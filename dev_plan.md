@@ -38,6 +38,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 ### 1.3 평가 공통
 
 - **데이터:** EuRoC MAV 전체(MH_01~05, V1_01~03, V2_01~03).
+  - https://docs.openvins.com/gs-datasets.html 에서 ground truth가 있는 데이터를 추가
 - **정확도:** `evo`로 ATE(SE3/Sim3 정렬)와 RPE를 계산한다. 같은 데이터에서 VINS-Fusion(mono+IMU)을 baseline으로 돌린다.
 - **비용:** PC 실행 시간이 아니라 **phase별 연산 수와 메모리 최대 사용량**을 주 지표로 쓴다. PC 시간은 참고로만 적는다.
 - **재현성:** 모든 결과는 스크립트 하나로 재생성할 수 있어야 한다. 각 결과에 commit hash와 설정을 기록한다.
