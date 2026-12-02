@@ -4,12 +4,14 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 ## E0 baseline
 
-- [x] 전체 실행: VINS mono(통계 패치), OpenVINS mono, Basalt × EuRoC 11 + UZH-FPV 3 (`scripts/run_e0.sh`, 2026-12-03 완료, 로그는 git 제외)
+- [x] 전체 실행: VINS mono(통계 패치), OpenVINS mono, Basalt × EuRoC 11 + UZH-FPV 5 (indoor_forward_5/6/7/9/10) (`scripts/run_e0.sh`, 2026-12-03 완료, 로그는 git 제외)
 - [x] ATE/RPE 표 (`results/E0/ate_rpe.md`)와 VINS 윈도우 통계 분포 (`results/E0/vins_mono/stats_summary.md`)
 - [ ] VINS 결과가 실행마다 얼마나 흔들리는지 확인: 패치 전후 비교에서 MH_05가 0.69 → 4.38 m, 나머지는 ±0.04 m. UZH indoor_forward_9는 발산(174 m). 시퀀스당 3회 이상 반복해 분포를 보고, 필요하면 재생 속도를 낮춰 실시간 영향을 분리
 - [x] `reports/E0.md` 작성 (dev_plan 3절 템플릿)
 - [ ] E1 입력용 윈도우 덤프를 VINS 패치에 추가 (dev_plan E1 덤프 형식, 20회 최적화마다 1개)
-- [ ] **OpenVINS mono EuRoC 발산 (우선)**: 전체 실행에서 EuRoC 7/11이 발산(sim3 scale ≈ 0, MH_02는 시작 15 s 만에 40 m 이탈). 나머지도 0.2~1.1 m. UZH 3개는 정상(0.21~0.46 m). `euroc_mav` 설정이 stereo 전제(정적 초기화, 내부/외부 파라미터·td 온라인 추정)라 mono에서 scale이 안 잡히는 것으로 의심. stereo 모드, 캘리브레이션 추정 끄기, `init_dyn_use`, 재생 속도를 바꿔 확인하고 OpenVINS 문서 수치와 비교. 확인 전까지 EuRoC mono 수치는 기준으로 쓰지 않음
+- [x] OpenVINS mono EuRoC 발산: 원인은 IMU 구독 QoS(best effort, 깊이 5)로 인한 IMU 메시지 약 25% 손실. 한 줄 QoS 수정 후 재실행 완료(`reports/E0.md` 이상 케이스 1, `results/E0_ovdebug/`)
+- [ ] OpenVINS MH_04: 시작 직후 손으로 움직이는 구간에서 정적 초기화가 잘못 걸려 발산(stereo, 동적 초기화도 발산). 14 s 늦게 시작하면 0.167 m. E3 자체 초기화의 정지 판정 설계에 반영
+- [ ] Basalt UZH scale 오차(Sim3 scale 1.01~1.12): kb4 변환과 stereo baseline, `euroc_config.json`을 UZH에 그대로 쓴 영향 확인
 - [ ] UZH-FPV에서 화면 전환 구간 분석: `vins_stats.csv`의 feature 수 급감 구간과 ATE 오차 구간을 겹쳐 보고, VINS(등속 예측, 실패 감지 없음), OpenVINS, Basalt를 비교
 - [ ] (가능하면) DM-VIO, SVO Pro baseline
 

@@ -9,6 +9,12 @@
 #   openvins.log  node output
 #
 # Like VINS, OpenVINS runs on real-time bag playback; results vary slightly run to run.
+#
+# Environment (for ablations):
+#   OV_PARAMS="name:=value ..."   extra ROS params, override estimator_config.yaml entries
+#   OV_NAME=<name>                result dir name (default openvins_<mode>)
+#   OV_ROOT=<dir under repo>      result root (default results/E0)
+#   OV_PLAY_ARGS="..."            extra ros2 bag play args (e.g. --start-offset 12)
 set -euo pipefail
 
 SEQ="${1:?usage: run_openvins.sh <SEQ> [mono|stereo] [RATE]}"
@@ -32,20 +38,24 @@ esac
 
 [ -f "$VIO_DATA/${DATA_DIR#/data/}/ros2/metadata.yaml" ] || { echo "missing ROS2 bag for $SEQ" >&2; exit 1; }
 
-NAME=openvins_$MODE
-OUT="$REPO/results/E0/$NAME/$SEQ"
+NAME="${OV_NAME:-openvins_$MODE}"
+ROOT="${OV_ROOT:-results/E0}"
+OUT="$REPO/$ROOT/$NAME/$SEQ"
+PARAMS=""
+for kv in ${OV_PARAMS:-}; do PARAMS+=" -p $kv"; done
 rm -rf "$OUT"; mkdir -p "$OUT"
 cp -r "$VIO_WS/src/open_vins/config/$OVCFG" "$OUT/config"
 
-C=/vio_test/results/E0/$NAME/$SEQ
+C=/vio_test/$ROOT/$NAME/$SEQ
+echo "${OV_PARAMS:-} ${OV_PLAY_ARGS:-}" > "$OUT/params.txt"
 "$REPO"/docker/ros2/run.sh "
 ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
     -p config_path:=$C/config/estimator_config.yaml -p verbosity:=WARNING \
-    -p use_stereo:=$STEREO -p max_cameras:=$NCAM > $C/openvins.log 2>&1 &
+    -p use_stereo:=$STEREO -p max_cameras:=$NCAM$PARAMS > $C/openvins.log 2>&1 &
 python3 /vio_test/tools/odom_to_tum.py --topic /ov_msckf/poseimu --type posecov --out $C/traj.txt > $C/recorder.log 2>&1 &
 REC=\$!
 sleep 3
-ros2 bag play $DATA_DIR/ros2 --rate $RATE --topics $TOPICS > $C/play.log 2>&1
+ros2 bag play $DATA_DIR/ros2 --rate $RATE ${OV_PLAY_ARGS:-} --topics $TOPICS > $C/play.log 2>&1
 sleep 3
 kill -INT \$REC 2>/dev/null || true
 wait \$REC 2>/dev/null || true
