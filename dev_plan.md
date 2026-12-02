@@ -150,7 +150,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 ## 라이선스 확인 (참조한 외부 코드)
 ```
 
-## 4. 사내 이식 인터페이스 (지켜야 할 경계)
+## 4. DSP 이식 인터페이스 (지켜야 할 경계)
 
 - core API는 C 호환 함수와 POD 구조체로 만든다. 예:
   - `ba_solve(const BaProblem*, BaState*, Arena*, const BaOptions*, BaReport*)`
