@@ -1,0 +1,65 @@
+# TODO
+
+dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목은 `[x]`로 표시하고 결과 위치를 적는다.
+
+## E0 baseline
+
+- [x] 전체 실행: VINS mono(통계 패치), OpenVINS mono, Basalt × EuRoC 11 + UZH-FPV 3 (`scripts/run_e0.sh`, 2026-12-03 완료, 로그는 git 제외)
+- [x] ATE/RPE 표 (`results/E0/ate_rpe.md`)와 VINS 윈도우 통계 분포 (`results/E0/vins_mono/stats_summary.md`)
+- [ ] VINS 결과가 실행마다 얼마나 흔들리는지 확인: 패치 전후 비교에서 MH_05가 0.69 → 4.38 m, 나머지는 ±0.04 m. UZH indoor_forward_9는 발산(174 m). 시퀀스당 3회 이상 반복해 분포를 보고, 필요하면 재생 속도를 낮춰 실시간 영향을 분리
+- [x] `reports/E0.md` 작성 (dev_plan 3절 템플릿)
+- [ ] E1 입력용 윈도우 덤프를 VINS 패치에 추가 (dev_plan E1 덤프 형식, 20회 최적화마다 1개)
+- [ ] **OpenVINS mono EuRoC 발산 (우선)**: 전체 실행에서 EuRoC 7/11이 발산(sim3 scale ≈ 0, MH_02는 시작 15 s 만에 40 m 이탈). 나머지도 0.2~1.1 m. UZH 3개는 정상(0.21~0.46 m). `euroc_mav` 설정이 stereo 전제(정적 초기화, 내부/외부 파라미터·td 온라인 추정)라 mono에서 scale이 안 잡히는 것으로 의심. stereo 모드, 캘리브레이션 추정 끄기, `init_dyn_use`, 재생 속도를 바꿔 확인하고 OpenVINS 문서 수치와 비교. 확인 전까지 EuRoC mono 수치는 기준으로 쓰지 않음
+- [ ] UZH-FPV에서 화면 전환 구간 분석: `vins_stats.csv`의 feature 수 급감 구간과 ATE 오차 구간을 겹쳐 보고, VINS(등속 예측, 실패 감지 없음), OpenVINS, Basalt를 비교
+- [ ] (가능하면) DM-VIO, SVO Pro baseline
+
+## E4 frontend (dev_plan E4에 반영됨)
+
+- [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
+- [ ] 추적 손실과 실패 정책: 재검출, IMU-only 유지 시간 상한, 실패 판정(잔차, bias, IMU-only 구간 길이), 재초기화. 실패 횟수와 IMU-only 구간 길이 보고
+
+## 추가 실험
+
+### 영상 밝기 전처리 ablation (CLAHE vs 전역 평활화 vs 패치 정규화)
+
+- **질문:** 매 프레임 CLAHE(DSP 라이브러리에 있음)를 적용하면 추적 안정성과 정확도가 나아지는가? 이미지 접근 비용만큼의 가치가 있는가?
+- **배경:**
+  - VINS-Mono는 CLAHE를 매 프레임 켬(clip 3.0, 8×8). VINS-Fusion ROS2 포트는 같은 코드를 꺼 둠.
+  - OpenVINS는 `histogram_method: NONE / HISTOGRAM / CLAHE` 옵션이 있고, 기본값은 HISTOGRAM.
+  - Basalt는 평활화 없이 패치를 평균 밝기로 정규화해서 추적.
+  - CLAHE는 타일별 매핑이 프레임마다 바뀌어 KLT의 밝기 불변 가정을 깰 수 있다. 전체 이미지를 두 번 읽어야 해서, on-chip 제약에서 이미지 접근 비용이 매 프레임 추가된다.
+- **1단계 (블랙박스, E0 직후):** OpenVINS mono로 `NONE` / `HISTOGRAM` / `CLAHE` 비교.
+  - 시퀀스: EuRoC MH_04, MH_05, V1_03, V2_03(어둡거나 빠른 구간) + UZH-FPV 3개.
+  - 지표: ATE, 추적 특징점 수, 실패/재초기화 여부.
+  - 실행마다 결과가 흔들리므로 조건당 2~3회 반복한다.
+- **2단계 (E4, 자체 frontend):** 아래 네 가지를 비교한다.
+  - 원본
+  - CLAHE 매 프레임
+  - CLAHE는 키프레임 검출에만 적용
+  - 원본 추적 + 패치 정규화(평균 정규화 또는 affine gain/bias, E5와 연결)
+- **완료 기준:** 조건별 ATE, 추적 길이 분포, frame당 이미지 접근량(해석적 모델)을 비교하고, frontend 전처리 방식을 권고한다.
+
+### descriptor 기반 재위치 추정 (relocalization) → dev_plan E7
+
+- **왜 필요한가:** 로봇청소기 같은 제품에서 매우 중요하다.
+  - 전원을 켰을 때, 저장된 지도 안에서 현재 위치를 찾아야 한다.
+  - 사람이 들어서 옮긴 뒤(kidnapped robot), 또는 추적이 끊긴 뒤에 이전 좌표계로 복귀해야 한다.
+  - 같은 방을 다시 지날 때 루프를 닫아 drift를 지워야 한다.
+  - KLT만으로는 한 번 끊긴 추적을 이전 지도에 다시 붙일 수 없다.
+- **구성 요소:**
+  - 키프레임마다 binary descriptor(BRIEF/ORB, 점당 32 B)와 3D 점을 저장한다. 특징점 수와 키프레임 수 상한으로 메모리를 제한한다.
+  - 후보 검색: 키프레임 수가 적으면 전수 해밍 매칭, 많으면 BoW(DBoW2식) 또는 전역 descriptor를 쓴다. 해밍 거리는 XOR + popcount라 DSP에 잘 맞는다.
+  - 기하 검증: 2D-3D 매칭 + PnP RANSAC, 인라이어 수 임계값.
+  - 복귀: VIO 좌표계와 지도 좌표계 사이의 4-DoF 변환(yaw + 위치, 중력 방향은 IMU로 고정)을 추정하고, 필요하면 pose graph를 최적화한다.
+  - 지도 저장/불러오기: 다음 세션에서 재사용한다(multi-session).
+- **평가 방법:**
+  - EuRoC는 같은 장소를 여러 번 녹화했다(MH_01~05는 같은 기계실, V1_*와 V2_*는 각각 같은 방). 한 시퀀스(예: MH_01)로 지도를 만들고, 다른 시퀀스의 임의 시점에서 재위치 추정을 시도한다.
+  - 지표: 재위치 성공률, 위치/자세 오차(GT 대비), 시도당 연산 수, 지도 메모리(키프레임당 바이트).
+  - kidnapped 시나리오: 시퀀스 중간에 영상과 IMU를 몇 초 잘라 내고, 복귀까지 걸린 시간과 정확도를 잰다.
+- **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, pose graph). E0에서는 끄고 돌렸으므로 켠 조건을 추가한다. ORB-SLAM3(GPL)의 multi-map 재위치 추정도 참고 대상이다.
+- **dev_plan 연결:** dev_plan E7(재위치 추정과 루프 클로저)로 올림(2026-12-03). 아래 baseline 실행은 E7 착수 전에 해 둔다.
+
+## 정리/결정 대기
+
+- [x] `docker/`, `scripts/`, `tools/` 커밋. `configs/`는 생성물(VINS 설정은 GPL 템플릿 파생)이라 제외
+- [x] `results/`: 궤적, `vins_stats.csv`, 요약 표만 커밋. 로그, 설정 복사본, `vio.csv`, Basalt `stats_*.ubjson` 등은 `.gitignore`

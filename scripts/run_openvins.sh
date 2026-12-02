@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Run OpenVINS (GPL-3.0, black-box baseline) on one sequence.
+#
+#   scripts/run_openvins.sh <SEQ> [mono|stereo] [RATE]     # default: mono, 1.0
+#
+# Output: results/E0/openvins_<mode>/<SEQ>/
+#   traj.txt      TUM trajectory of /ov_msckf/poseimu (filter estimate, IMU frame)
+#   config/       OpenVINS config used (euroc_mav or uzhfpv_indoor, unmodified)
+#   openvins.log  node output
+#
+# Like VINS, OpenVINS runs on real-time bag playback; results vary slightly run to run.
+set -euo pipefail
+
+SEQ="${1:?usage: run_openvins.sh <SEQ> [mono|stereo] [RATE]}"
+MODE="${2:-mono}"
+RATE="${3:-1.0}"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+VIO_DATA="${VIO_DATA:-$HOME/Workspace/vio_data}"
+VIO_WS="${VIO_WS:-$HOME/Workspace/vio_ws}"
+source "$REPO/scripts/lib_seq.sh"
+seq_info "$SEQ"
+
+case "$MODE" in
+    mono)   STEREO=false; NCAM=1; TOPICS="$IMU_TOPIC $CAM0_TOPIC" ;;
+    stereo) STEREO=true;  NCAM=2; TOPICS="$IMU_TOPIC $CAM0_TOPIC $CAM1_TOPIC" ;;
+    *) echo "mode must be mono or stereo" >&2; exit 1 ;;
+esac
+case "$DATASET" in
+    euroc)  OVCFG=euroc_mav ;;
+    uzhfpv) OVCFG=uzhfpv_indoor ;;
+esac
+
+[ -f "$VIO_DATA/${DATA_DIR#/data/}/ros2/metadata.yaml" ] || { echo "missing ROS2 bag for $SEQ" >&2; exit 1; }
+
+NAME=openvins_$MODE
+OUT="$REPO/results/E0/$NAME/$SEQ"
+rm -rf "$OUT"; mkdir -p "$OUT"
+cp -r "$VIO_WS/src/open_vins/config/$OVCFG" "$OUT/config"
+
+C=/vio_test/results/E0/$NAME/$SEQ
+"$REPO"/docker/ros2/run.sh "
+ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+    -p config_path:=$C/config/estimator_config.yaml -p verbosity:=WARNING \
+    -p use_stereo:=$STEREO -p max_cameras:=$NCAM > $C/openvins.log 2>&1 &
+python3 /vio_test/tools/odom_to_tum.py --topic /ov_msckf/poseimu --type posecov --out $C/traj.txt > $C/recorder.log 2>&1 &
+REC=\$!
+sleep 3
+ros2 bag play $DATA_DIR/ros2 --rate $RATE --topics $TOPICS > $C/play.log 2>&1
+sleep 3
+kill -INT \$REC 2>/dev/null || true
+wait \$REC 2>/dev/null || true
+cat $C/recorder.log
+"
+echo "trajectory: $OUT/traj.txt ($(wc -l < "$OUT/traj.txt") poses)"

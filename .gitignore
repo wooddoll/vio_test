@@ -1,0 +1,21 @@
+# Baseline (comparison-only) sources and builds live outside this repo
+# (~/Workspace/vio_ws) and are never tracked. GPL code must not enter this
+# repo; see dev_plan.md 1.1.
+/VINS-Fusion/
+/basalt/
+
+# Datasets are large binary data; never tracked.
+/dataset/
+
+# Generated configs (reproduced by scripts/prepare_uzhfpv.sh). The VINS config is
+# derived from a GPL template, so it stays out of the repo.
+/configs/
+
+# Results: keep trajectories, statistics and summary tables; drop logs, copies of
+# baseline configs (GPL), Basalt binary stats and the buggy VINS vio.csv.
+/results/**/*.log
+/results/**/config/
+/results/**/vio.csv
+/results/**/stats_*.ubjson
+/results/**/groundtruth.txt
+/results/**/basalt_ate.txt

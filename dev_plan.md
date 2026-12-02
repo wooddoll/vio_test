@@ -25,7 +25,7 @@
 | 항목 | 규칙 |
 |---|---|
 | 언어 | C++17, 예외/RTTI 없음, 헤더 의존 최소 |
-| 의존성 | core에는 Eigen/Ceres/OpenCV를 쓰지 않는다. 도구, IO, 기준 해(reference) 쪽에서는 사용해도 된다 |
+| 의존성 | core 백엔드(BA, marginalization, depth filter 등)에는 Eigen/Ceres/OpenCV를 쓰지 않는다. frontend의 이미지 처리(KLT, 특징점 검출)는 OpenCV를 써도 된다(E4 참고). 도구, IO, 기준 해(reference) 쪽에서는 모두 사용해도 된다 |
 | 수치 | hot path는 float32만 쓴다. double은 기준 해와 평가에만 쓴다 |
 | 메모리 | hot path에서 동적 할당을 하지 않는다. 모든 작업 버퍼는 **arena allocator**에서 받는다. arena 크기(예산)는 런타임 인자다 |
 | 크기 상한 | 컴파일 타임 상수: `MAX_KF=11`, `MAX_FEAT_PER_FRAME=200`, `MAX_LANDMARKS`(예: 300) |
@@ -33,7 +33,7 @@
 | 분기 | 내부 루프에서 데이터 의존 분기를 최소화한다(마스크/select 형태 선호) |
 | 계측 | phase별로 **연산 수**(mul/add, div, sqrt, 기타)와 **arena 최대 사용량**을 세는 계측 빌드 옵션을 둔다 |
 
-phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba_schur`, `ba_solve`, `ba_backsub`, `marginalize`.
+phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba_schur`, `ba_solve`, `ba_backsub`, `marginalize`, `msckf_update`(E4b), `reloc_search`, `reloc_pnp`, `pose_graph`(E7).
 
 ### 1.3 평가 공통
 
@@ -47,6 +47,8 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 
 각 단계 산출물: 코드, `reports/E<n>.md`(아래 3절 템플릿), 원시 결과 CSV.
 
+진행 중 생긴 할 일과 단계 밖 추가 실험(예: 영상 밝기 전처리 ablation)은 [TODO.md](TODO.md)에서 관리한다.
+
 ### E0. baseline 환경
 
 - **작업:**
@@ -54,6 +56,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 다음 baseline을 실행한다.
     - VINS-Fusion mono+IMU (필수)
     - Basalt VIO (필수, BSD)
+    - OpenVINS mono+IMU (GPL, MSCKF 계열 비교용. E4b의 참고 기준)
     - DM-VIO (가능하면)
     - SVO Pro (가능하면)
   - VINS-Fusion 백엔드 통계를 덤프하는 패치를 만든다. 패치는 GPL 저장소 안에 두고 core로 옮기지 않는다.
@@ -110,19 +113,53 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 ### E4. 매 frame 경로 + 키프레임 분리
 
 - **작업:**
-  - **KLT:** 피라미드 Lucas-Kanade, 고정 패치. OpenCV는 기준으로만 쓰고 core에서는 직접 구현한다. GFTT 또는 FAST 검출은 키프레임에서만 한다.
+  - **KLT:** 피라미드 Lucas-Kanade, 고정 패치. OpenCV(`calcOpticalFlowPyrLK`)를 그대로 쓴다. 실제 DSP 코드는 어차피 재작성하므로, core는 알고리즘 구성과 정확도를 검증하는 기준 역할에 집중한다. GFTT 또는 FAST 검출(OpenCV)은 키프레임에서만 한다.
+  - **자이로 기반 KLT 초기값:** 직전 프레임부터 현재 프레임까지 자이로를 적분해 회전 R을 구한다. 각 점을 회전 homography `K·R·K⁻¹`로 옮긴 위치(깊이를 아는 점은 IMU 예측 pose로 재투영한 위치)에서 추적을 시작한다. 빠른 회전(UZH-FPV 같은 화면 전환)에서 추적 손실을 줄이는 것이 목적이다. 등속 외삽(VINS-Fusion 방식)과 예측 없음을 함께 비교한다.
+  - **추적 손실과 실패 정책:**
+    - 추적 점이 임계값 아래로 떨어지면 즉시 재검출하고, 그동안 pose는 IMU 전파로 유지한다.
+    - IMU-only 구간이 일정 시간을 넘거나, 백엔드 잔차나 bias가 비정상이면 실패로 판정한다. VINS-Fusion ROS2 포트는 `failureDetection()`이 항상 false라 이 판정이 없다.
+    - 실패 시 처리: (1) 재초기화(새 좌표계, 궤적 끊김을 기록), (2) 재위치 추정이 있으면 이전 좌표계로 복귀(TODO.md 참고).
+    - 실패 감지 횟수, IMU-only 구간 길이, 재초기화 횟수를 보고한다.
   - **pose-only GN:** 점은 고정하고, 재투영 잔차와 IMU 예측 prior로 3~5회 반복한다.
   - **depth filter (Vogiatzis & Hernández 2011, SVO 방식):**
     - seed마다 (역깊이 평균, 분산, Beta a, b)를 둔다.
     - epipolar 탐색으로 측정한 뒤 갱신한다.
     - 수렴한 seed만 백엔드에 넘긴다.
   - **키프레임 정책:** 백엔드(E3)는 키프레임에서만 실행한다. 비키프레임은 pose-only 결과를 출력한다.
-  - **이미지 접근:** 전체 이미지가 on-chip에 들어가지 않는다고 가정한다. 타일 또는 패치 단위 접근 API로 감싸고, 타일 로드 횟수와 바이트를 센다.
+  - **frontend 비용 추정:** OpenCV 내부의 반복 수와 메모리 접근은 직접 셀 수 없으므로 해석적 모델로 추정한다.
+    - 연산 수: 추적한 특징점 수 × 피라미드 단계 × 반복 상한(또는 OpenCV 종료 조건) × 패치 크기당 연산.
+    - 이미지 접근: 전체 이미지가 on-chip에 들어가지 않는다고 가정하고, 특징점마다 단계별 패치(+탐색 여유) 영역을 타일 단위로 환산해 로드 횟수와 바이트를 계산한다.
+    - 실측이 필요해지면(예: 반복 수 분포가 비용을 좌우하는 경우) 그때 계측 가능한 얇은 자체 KLT로 바꾼다.
 - **완료 기준:**
   - ATE가 E3 대비 +10% 이내.
   - 키프레임 비율을 보고한다.
-  - frame당 연산 수와 이미지 바이트 접근량을 보고한다.
+  - frame당 연산 수와 이미지 바이트 접근량을 보고한다(frontend는 위 해석적 모델 추정치, 백엔드와 pose-only/depth filter는 계측값).
   - 백엔드 실행 빈도가 E3 대비 얼마나 줄었는지 보고한다.
+  - KLT 초기값 방식별(예측 없음 / 등속 / 자이로) 추적 길이 분포와 ATE. UZH-FPV를 반드시 포함한다.
+  - 전 시퀀스에서 발산 없음. 실패가 감지되면 재초기화나 복귀로 이어져야 한다.
+
+### E4b. (비교) MSCKF식 매 frame 갱신
+
+- **목적:** E4의 pose-only GN을 MSCKF 갱신으로 바꿨을 때 정확도, 연산, 메모리가 어떻게 달라지는지 확인한다. 그 결과로 매 frame 경로의 방식을 결정한다.
+- **작업:**
+  - 논문 수식(Mourikis & Roumeliotis 2007, OpenVINS 기술 문서의 유도)을 보고 직접 구현한다. OpenVINS 코드는 GPL이므로 복사하거나 번역하지 않는다. 비교할 때는 블랙박스로만 실행한다.
+  - **상태:** IMU 상태(15)와 최근 N개 clone pose(6N)를 둔다. N은 E4 비키프레임 구간에 맞춘다(예: 5~11). 랜드마크는 상태에 넣지 않는다.
+  - **갱신:**
+    - 트랙이 끝나거나 clone이 빠질 때 점을 삼각측량하고 재투영 잔차를 선형화한다.
+    - H_f의 left null space로 투영해 점 항을 소거한다(Givens 회전).
+    - 측정을 QR로 압축한 뒤 EKF 갱신을 한 번 한다.
+    - 이상치는 Mahalanobis(χ²) 검정으로 거른다.
+  - **FEJ**를 적용해 관측 불가능한 방향(yaw, 위치)으로 정보가 잘못 생기는 것을 막는다.
+  - **float32 수치 형태:** 공분산 형태와 square-root(또는 정보) 형태를 비교한다. 대칭 강제와 양정치 유지 여부를 확인한다.
+  - **키프레임 BA(E3)와의 연결:** 키프레임에서 BA 결과로 필터의 상태와 공분산을 재설정하는 방식을 정한다(예: BA의 marginal 공분산으로 clone 공분산을 초기화).
+  - E4와 같은 frontend(KLT), 키프레임 정책, frontend 비용 모델을 공유한다. 매 frame 갱신만 바꿔서 비교한다.
+- **완료 기준:**
+  - 같은 조건에서 pose-only GN 대비 ATE/RPE와 비키프레임 구간 drift.
+  - frame당 연산 수의 p50/p99/max. 트랙이 한꺼번에 끝날 때 비용이 몰리는 꼬리를 따로 보고한다.
+  - 상주 메모리(공분산 크기)와 arena 최대 사용량.
+  - float32 공분산 형태에서 발산하거나 비양정이 된 횟수.
+  - OpenVINS mono(E0 baseline)와 정확도를 참고로 비교한다.
+  - 매 frame 경로로 어느 쪽을 채택할지 권고한다.
 
 ### E5. (선택) SVO식 sparse image alignment
 
@@ -136,6 +173,36 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 예산 파라미터를 바꿔가며 sweep한다(예: 32/48/64/96/128 KB).
   - 예산을 초과하면 타일링 fallback 경로로 간다.
 - **완료 기준:** 예산별 성공 여부, 정확도, 연산 수 표. 최소 동작 예산을 제시한다.
+- 재위치 추정 지도(E7)는 상주 영역과 별도로, 키프레임 수에 비례하는 저장 예산으로 계산한다.
+
+### E7. 재위치 추정과 루프 클로저 (descriptor 기반)
+
+- **목적:** 저장된 지도 안에서 현재 위치를 다시 찾는다. 로봇청소기 같은 제품의 다음 상황에 필요하다.
+  - 전원을 켰을 때 위치 찾기
+  - 사람이 들어서 옮긴 경우(kidnapped robot)
+  - 추적이 끊긴 뒤 이전 좌표계로 복귀(E4 실패 정책과 연결)
+  - 같은 곳을 다시 지날 때 drift 제거
+- **작업:**
+  - **키프레임 지도:** 키프레임마다 pose, binary descriptor(BRIEF 또는 ORB, 점당 32 B), 3D 점(또는 host 역깊이)을 저장한다.
+    - 키프레임 수와 키프레임당 특징점 수에 상한을 둔다. 중복 키프레임은 정리한다.
+    - descriptor 계산은 키프레임에서만 한다. 매 frame 경로에는 비용을 추가하지 않는다.
+  - **후보 검색:**
+    - 키프레임 수가 작으면 전수 해밍 매칭(XOR + popcount)을 쓴다.
+    - 키프레임 수가 크면 BoW(DBoW2식 어휘 트리) 또는 전역 descriptor를 쓴다. 어휘 크기는 메모리 예산 안에서 정한다.
+  - **기하 검증:** 2D-3D 매칭 후 PnP RANSAC(EPnP 또는 P3P)으로 pose를 구하고, 인라이어 수와 재투영 오차로 수락 여부를 정한다.
+  - **좌표계 정렬:** IMU로 중력 방향을 알기 때문에, VIO 좌표계와 지도 좌표계 사이는 4-DoF(yaw + 위치)로 정렬한다. 루프 클로저에서는 4-DoF pose graph를 최적화한다.
+  - **지도 저장/불러오기:** 직렬화 형식을 정의해 다음 세션에서 재사용한다(multi-session).
+  - **core 범위:** 해밍 매칭, PnP, pose graph는 core 규칙(float32, arena, 계측)을 따른다. descriptor 추출은 E4처럼 OpenCV를 써도 되고, 비용은 해석적 모델로 추정한다.
+- **평가:**
+  - EuRoC는 같은 장소를 여러 번 녹화했다(MH_01~05는 같은 기계실, V1_*와 V2_*는 각각 같은 방).
+    - 한 시퀀스로 지도를 만들고, 같은 장소의 다른 시퀀스에서 임의 시점 N개를 골라 재위치 추정을 시도한다.
+  - **kidnapped 시나리오:** 시퀀스 중간의 영상과 IMU를 몇 초 잘라 낸다. 복귀까지 걸린 시간과 복귀 후 정확도를 잰다.
+  - **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, 4-DoF pose graph)을 켠 조건, 가능하면 ORB-SLAM3 multi-map. 둘 다 GPL이므로 실행해서 비교만 한다.
+- **완료 기준:**
+  - 재위치 추정 성공률(precision/recall)과 오검출(잘못된 위치를 수락한 경우) 비율. 오검출은 0을 목표로 한다.
+  - 성공 시 위치/자세 오차(GT 대비).
+  - 시도당 연산 수, 키프레임당 지도 메모리, 전체 지도 크기.
+  - 루프 클로저를 켰을 때 ATE 개선량. 같은 시퀀스로 E3/E4 결과와 비교한다.
 
 ## 3. 보고서 템플릿 (`reports/E<n>.md`)
 
@@ -175,4 +242,15 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **depth filter:** Vogiatzis & Hernández, *Video-based, real-time multi-view stereo*, IVC 2011.
 - **역깊이 표현:** Civera, Davison, Montiel, *Inverse Depth Parametrization for Monocular SLAM*, T-RO 2008.
 - **IMU preintegration:** Forster et al., *On-Manifold Preintegration*, T-RO 2017.
+- **MSCKF / 필터 계열:**
+  - Mourikis & Roumeliotis, *A Multi-State Constraint Kalman Filter for Vision-aided Inertial Navigation*, ICRA 2007.
+  - Geneva et al., *OpenVINS: A Research Platform for Visual-Inertial Estimation*, ICRA 2020 (GPL). 기술 문서(docs.openvins.com)에 수식 유도가 있다.
+  - Huang, Mourikis, Roumeliotis, *Observability-based Rules for Designing Consistent EKF SLAM Estimators*, IJRR 2010 (FEJ).
+  - Li & Mourikis, *High-precision, consistent EKF-based visual-inertial odometry*, IJRR 2013 (MSCKF 2.0).
+- **재위치 추정 / 루프 클로저:**
+  - Calonder et al., *BRIEF: Binary Robust Independent Elementary Features*, ECCV 2010.
+  - Rublee et al., *ORB: An efficient alternative to SIFT or SURF*, ICCV 2011.
+  - Gálvez-López & Tardós, *Bags of Binary Words for Fast Place Recognition in Image Sequences*, T-RO 2012 (DBoW2).
+  - Lepetit, Moreno-Noguer, Fua, *EPnP: An Accurate O(n) Solution to the PnP Problem*, IJCV 2009.
+  - Campos et al., *ORB-SLAM3*, T-RO 2021 (GPL). multi-map 재위치 추정 참고.
 - **벤치마크:** Delmerico & Scaramuzza, *A Benchmark Comparison of Monocular VIO Algorithms for Flying Robots*, ICRA 2018.
