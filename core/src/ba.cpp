@@ -1307,6 +1307,13 @@ int qr_columns(float *A, int C, int M, int *ri, int prow, int j0, int j1, int *p
                 n2 += a * a;
             }
             const float a0 = A[ri[prow] * C + j];
+            // rounding remnants (gauge_project leaves ~1e-20 where the exact value is 0): their
+            // squares underflow, v^T v becomes 0 and beta inf, which turned whole priors into
+            // NaN on EuRoC (E3 step 6). Below 1e-30 (|a| < 1e-15) the column carries nothing.
+            if (!(to_f(n2) > 1e-30f)) {
+                for (int q = 0; q < k; q++) A[ri[L[q]] * C + j] = 0.0f;
+                continue;
+            }
             const real nrm = vsqrt(n2);
             const real alpha = a0 > 0.0f ? -nrm : nrm;
             const real v0 = real(a0) - alpha;
@@ -1812,6 +1819,8 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
         }  // information form
         if (status == 0 && mo->gauge_project && !mo->sqrt && out->vi) prior_gauge_project(out, P->gravity);
     }
+    // a non-finite prior makes every later solve fail (BA_ERR_NONFINITE) until it is dropped
+    if (status == 0 && !ba_prior_finite(out)) status = -4;
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
     vio_arena_release(arena, mark);
@@ -1900,6 +1909,10 @@ void prior_gauge_project(BaPrior *pr, const float *gravity)
                     last = r;
                 }
             if (last == c) continue;  // already triangular in this column
+            if (!(to_f(nn) > 1e-30f)) {  // rounding remnants only (see qr_columns)
+                for (int r = c; r <= last; r++) R[r * n + c] = 0.0f;
+                continue;
+            }
             const real nr = vsqrt(nn);
             const real x0 = R[c * n + c];
             const real alpha = x0 > real(0.0f) ? -nr : nr;
@@ -1983,6 +1996,23 @@ extern "C" void ba_prior_gauge_info(const BaPrior *pr, const float gravity[3], f
         }
         q[j] = to_f(s / tr);
     }
+}
+
+extern "C" int ba_prior_finite(const BaPrior *pr)
+{
+    if (!pr) return 0;
+    if (pr->num_kf == 0) return 1;
+    const int n = pr->dim;
+    if (n < 0 || n > VIO_PRIOR_MAX_DIM) return 0;
+    float acc = pr->c;  // x - x is NaN for inf and NaN, 0 otherwise
+    for (int i = 0; i < n * n; i++) acc += pr->H[i] - pr->H[i];
+    for (int i = 0; i < n; i++) acc += pr->b[i] - pr->b[i];
+    if (pr->has_sqrt) {
+        acc += pr->c0 - pr->c0;
+        for (int i = 0; i < n * n; i++) acc += pr->R[i] - pr->R[i];
+        for (int i = 0; i < n; i++) acc += pr->r[i] - pr->r[i];
+    }
+    return acc - acc == 0.0f;
 }
 
 extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr_w)

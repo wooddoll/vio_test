@@ -1064,6 +1064,21 @@ static void test_bias_walk()
         std::printf("bias walk sqrt (%s): |H' - ref| %.2e (max %.2e), |b' - ref| %.2e (max %.2e)\n",
                     ds ? "datasheet" : "VINS noise", eh, hmax, eb, bmax);
         CHECK(eh < 1e-5 * hmax && eb < 1e-4 * bmax, "sqrt bias walk deviates from the covariance form");
+        // ba_prior_finite: the prior above is usable; one inf / NaN anywhere it is read is not
+        CHECK(ba_prior_finite(&pr), "finite prior reported non-finite");
+        const float bad[2] = {INFINITY, NAN};
+        for (float x : bad) {
+            static BaPrior q;
+            q = pr;
+            q.R[n * n - 1] = x;
+            CHECK(!ba_prior_finite(&q), "non-finite R not detected");
+            q = pr;
+            q.c = x;
+            CHECK(!ba_prior_finite(&q), "non-finite c not detected");
+            q = pr;
+            q.b[n / 2] = x;
+            CHECK(!ba_prior_finite(&q), "non-finite b not detected");
+        }
     }
 }
 

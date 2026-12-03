@@ -226,7 +226,8 @@ typedef struct BaMargOptions {
                            prior's old gauge */
 } BaMargOptions;
 typedef struct BaMargReport {
-    int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite */
+    int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite,
+                            -4 non-finite prior (out is not usable; E3 step 6) */
     int dim;             /* prior dimension */
     int rank;            /* kept eigenvalues / pivots (clean = 1 / 2), else dim */
     int negative;        /* eigenvalues / pivots < 0 before cleaning (clean = 1 / 2) */
@@ -250,6 +251,11 @@ void ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w);
  * translation x, y, z, then yaw about gravity), q_j = n_j^T H n_j / (trace H / dim).
  * Zero in exact arithmetic. Diagnostic. */
 void ba_prior_gauge_info(const BaPrior *prior, const float gravity[3], float q[4]);
+
+/* 1 if every used value of the prior (H, b, c and, with has_sqrt, R, r, c0) is finite.
+ * ba_marginalize checks its output with it (status -4); call it after ba_prior_bias_walk
+ * or any other in-place update before handing the prior to ba_solve. */
+int ba_prior_finite(const BaPrior *prior);
 
 /* Sum of squared residuals at state (float, same residual as ba_solve). Uses no arena. */
 float ba_sse(const BaProblem *problem, const BaState *state);
