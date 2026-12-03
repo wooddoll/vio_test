@@ -6,10 +6,10 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 - [x] 전체 실행: VINS mono(통계 패치), OpenVINS mono, Basalt × EuRoC 11 + UZH-FPV 5 (indoor_forward_5/6/7/9/10) (`scripts/run_e0.sh`, 2026-12-03 완료, 로그는 git 제외)
 - [x] ATE/RPE 표 (`results/E0/ate_rpe.md`)와 VINS 윈도우 통계 분포 (`results/E0/vins_mono/stats_summary.md`)
-- [x] VINS 실행 간 변동: 같은 빌드 3회(`vins_mono`, `_r2`, `_r3`). 쉬운 시퀀스는 결정적, MH_05 0.27~4.4 m, V2_02/V2_03 1/3 발산, indoor_forward_6 2/3 같은 값으로 발산(`reports/E0.md`)
+- [x] VINS 실행 간 변동: 같은 빌드 4회(`vins_mono`, `_r2`~`_r4`). 쉬운 시퀀스는 결정적, MH_05 0.27~4.4 m, V2_01/V2_02/V2_03 각 1/4 발산, indoor_forward_6 3/4 발산(`reports/E0.md`)
 - [x] `reports/E0.md` 작성 (dev_plan 3절 템플릿)
 - [x] E1 입력용 윈도우 덤프를 VINS 패치에 추가(`window_dump.h`, `VINS_DUMP_EVERY`, 검증 `tools/window_dump_check.py`). V1_01 시험 70케이스 정상
-- [ ] 전체 시퀀스 윈도우 덤프 생성(VINS 1회, 약 950케이스 예상) → E1 입력
+- [x] 전체 시퀀스 윈도우 덤프 생성: `vins_mono_r4`, 964케이스(깨끗한 769개), 검사 결과 `results/E0/vins_mono_r4/window_dump_check.csv`
 - [ ] indoor_forward_6 재현 발산 분석(r2, r3가 같은 값 197 m로 발산)
 - [x] OpenVINS mono EuRoC 발산: 원인은 IMU 구독 QoS(best effort, 깊이 5)로 인한 IMU 메시지 약 25% 손실. 한 줄 QoS 수정 후 재실행 완료(`reports/E0.md` 이상 케이스 1, `results/E0_ovdebug/`)
 - [ ] OpenVINS MH_04: 시작 직후 손으로 움직이는 구간에서 정적 초기화가 잘못 걸려 발산(stereo, 동적 초기화도 발산). 14 s 늦게 시작하면 0.167 m. E3 자체 초기화의 정지 판정 설계에 반영
