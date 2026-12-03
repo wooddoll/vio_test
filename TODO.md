@@ -44,7 +44,7 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 고유값 정리(대각 스케일링 + Jacobi)는 18.6M/회로 raw(0.43M)의 45배인데 정확도 차이 없음 → 기본 raw
 - [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
 - [ ] **윈도우 정책:** 소거된 KF에 host된 점을 marginalize 후 버림(이중 계산 없음, 60 s RMSE 절반) vs VINS식 재기준화. 실데이터(긴 트랙)에서 5단계에 비교. 소거하지 않고 재기준화하는 변형은 일부 시드에서 발산
-- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 구현으로 드리프트 몫을 분리하고, `BaPrior` `(H, b)`만 double 유지 vs square-root(QR, float32) 형태 비교(주의: Schur 계산만 double로 하고 `BaPrior.H`를 float32로 내리면 `b + H dx`의 $\kappa^2$ 반올림 손실이 남음)
+- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 해는 오프라인 드리프트 몫 분리 전용으로만 사용하고(DSP hot path는 float32 전용), 실제 오차가 유의미하면 **순수 float32 square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)로 전환
 - [ ] `ba_prior_bias_walk` 수치 안정화: 현재 `H_bb + Q⁻¹`은 데이터시트 `gyr_w = 2e-6`에서 `Q⁻¹ ≈ 1e12`로 `H_bb`가 float32 가수부 밖으로 밀림 → $Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 변경 검토
 - [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
 - [ ] 두 번째 최신 KF 소거(VINS의 비키프레임 처리)는 E4에서 비키프레임을 윈도우에 넣지 않으므로 보류

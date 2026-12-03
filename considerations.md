@@ -15,8 +15,8 @@ E2~E3(1~4단계)에서 확인된 사항을 반영하고, **E3 5~6단계 ~ E7**�
 ## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
 - **IMU preintegration & bias random walk (해결):** 200 Hz 1 s 적분 자체는 float32/double 차가 작고(`dR 2.4e-7`, `dv 4.3e-6`, `dp 4e-7`), 데이터시트급 bias random walk(`gyr_w = 2e-6`)의 정보 폭발(`~1e12`)은 **윈도우 공유 bias(`imu_shared_bias`, `32570e2`)**로 해소했다. 실데이터의 온도 드리프트 대응 여부만 5단계에서 최종 확인한다.
 - **정보 형태 Marginalization prior의 $\kappa^2$ 정밀도 한계 (핵심 후속):** 4단계(`c77decb`)에서 대각 스케일링 Jacobi 고유값 정리는 비용만 45배(`18.6M` vs `0.43M`) 늘고 정확도 이득이 없어 기본 `raw`로 정리했다. 반면 정보 행렬 `H = J^T J`는 조건수가 제곱되어 가장 약한 방향(스케일/속도/ba, 정보 `~20`)이 `H` 원소(`~1e6`)의 float32 반올림 한계에 걸린다.
-  - **주의:** `ba_marginalize`의 Schur 계산만 double로 하더라도 `BaPrior.H`를 float32로 저장하면 BA 내부 `b + H dx`에서 동일한 반올림 손실이 남는다.
-  - 근본 비교 후보는 **(a) float32 Square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)와 **(b) `BaPrior`의 `(H, b)`만 double 유지**(dim 96 기준 ~74 KB)이다. 먼저 double 기준 구현으로 60 s 드리프트 중 float32 prior 몫을 분리한 뒤 선택한다.
+  - **주의:** 타겟 DSP는 fp32 벡터 연산만 지원하므로(`dev_plan.md` 1.2절: hot path float32 전용) core 내부에서 double을 쓰는 방향은 채택하지 않는다. 또한 `ba_marginalize`의 Schur만 double로 계산하더라도 `BaPrior.H`를 float32로 저장하면 BA 내부 `b + H dx`에서 동일한 $\kappa^2$ 반올림 손실이 남는다.
+  - 따라서 double 구현은 **60 s 드리프트 중 float32 정보 형태 prior가 차지하는 오차 몫을 분리하는 오프라인 기준 해**로만 쓰고, 실제 오차가 유의미하다면 core 채택 후보는 **순수 float32 Square-root(QR) prior**(`R dx + r` 직접 유지, 조건수 $\kappa^2 \to \kappa$ 완화)로 전환한다.
 - **`ba_prior_bias_walk`의 `Q⁻¹` 스케일링 주의:** 현재 `A = H_bb + Q⁻¹`에서 데이터시트 `gyr_w = 2e-6, dt = 0.25 s`이면 `Q⁻¹ = 1e12`가 되어 `H_bb`가 float32 가수부 밖으로 밀린다. $M = Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 풀면 `Q⁻¹` 폭발 없이 임의의 작은 `acc_w`/`gyr_w`에서도 안정적이다.
 
 ## 3. 원점 시프트 · Gauge · 윈도우 소거 정책 (E3)
