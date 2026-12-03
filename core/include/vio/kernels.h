@@ -88,12 +88,38 @@ inline void obs_linearize(int n, int L, const float *Rth, const float *tth, cons
     }
 }
 
+/* Huber IRLS weighting of the n observations of one point, in place.
+ * s = |r|^2; w = 1 if s <= delta^2 else delta / sqrt(s); r and all Jacobian rows are
+ * scaled by sqrt(w), so the normal equations carry w (iteratively reweighted least
+ * squares on the Huber cost rho(s) = s or 2 delta sqrt(s) - delta^2). */
+inline void obs_huber_weight(int n, int L, float delta_f, float *r, float *Jr, float *Jh, float *Jt)
+{
+    const real delta = delta_f, d2 = delta * delta;
+    for (int i = 0; i < n; i++) {
+        const real r0 = r[i], r1 = r[L + i];
+        const real sq = r0 * r0 + r1 * r1;
+        const bool out = sq > d2;
+        const real nrm = vsqrt(vmax(sq, d2));  // >= delta, no division by ~0
+        const real sw = vselect(out, vsqrt(delta / nrm), real(1.0f));
+        r[i] = to_f(r0 * sw);
+        r[L + i] = to_f(r1 * sw);
+        Jr[i] = to_f(real(Jr[i]) * sw);
+        Jr[L + i] = to_f(real(Jr[L + i]) * sw);
+        for (int k = 0; k < 12; k++) {
+            Jh[k * L + i] = to_f(real(Jh[k * L + i]) * sw);
+            Jt[k * L + i] = to_f(real(Jt[k * L + i]) * sw);
+        }
+    }
+}
+
 /* Residuals only (cost evaluation). Same inputs as obs_linearize; returns the sum of
- * squared residuals and writes z[L]. */
+ * rho(|r|^2) (plain squared norm if delta <= 0, Huber otherwise) and writes z[L]. */
 inline real obs_residual(int n, int L, const float *Rth, const float *tt, const float *u,
                          const float *v, float bx, float by, float rho_f, const float *th,
-                         float *z)
+                         float *z, float delta_f = 0.0f)
 {
+    const bool robust = delta_f > 0.0f;
+    const real delta = delta_f, d2 = delta * delta;
     const real rho = rho_f;
     const real c0 = real(bx) - rho * th[0];
     const real c1 = real(by) - rho * th[1];
@@ -106,7 +132,13 @@ inline real obs_residual(int n, int L, const float *Rth, const float *tt, const 
         const real iz = real(1.0f) / X2;
         const real r0 = X0 * iz - u[i];
         const real r1 = X1 * iz - v[i];
-        sse += r0 * r0 + r1 * r1;
+        const real sq = r0 * r0 + r1 * r1;
+        if (robust) {
+            const bool out = sq > d2;
+            sse += vselect(out, real(2.0f) * delta * vsqrt(vmax(sq, d2)) - d2, sq);
+        } else {
+            sse += sq;
+        }
         z[i] = to_f(X2);
     }
     return sse;

@@ -188,6 +188,7 @@ void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, flo
             n = gather(c, p, T);
             kern::obs_linearize(n, L, c.Rth, c.tth, c.tt, c.u, c.v, P->point_x[p], P->point_y[p],
                                 rho[p], T + 3 * h, c.r, c.Jr, c.Jh, c.Jt, c.z);
+            if (c.opt->huber_delta > 0.0f) kern::obs_huber_weight(n, L, c.opt->huber_delta, c.r, c.Jr, c.Jh, c.Jt);
         }
         PhaseScope ps(VIO_PHASE_BA_SCHUR);
         float hpp, bp;
@@ -264,6 +265,7 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
             n = gather(c, p, &s->t[0][0]);
             kern::obs_linearize(n, L, c.Rth, c.tth, c.tt, c.u, c.v, P->point_x[p], P->point_y[p],
                                 s->inv_depth[p], &s->t[h][0], c.r, c.Jr, c.Jh, c.Jt, c.z);
+            if (c.opt->huber_delta > 0.0f) kern::obs_huber_weight(n, L, c.opt->huber_delta, c.r, c.Jr, c.Jh, c.Jt);
             kern::point_coupling(n, L, c.r, c.Jr, c.Jh, c.Jt, &hpp, &bp, c.wh, c.wt);
             wh = c.wh;
             wt = c.wt;
@@ -305,7 +307,7 @@ float evaluate(Ctx &c, const float *R, const float *T, const float *rho, int *be
         const int h = P->point_host[p];
         const int n = gather(c, p, T);
         sse += kern::obs_residual(n, c.L, c.Rth, c.tt, c.u, c.v, P->point_x[p], P->point_y[p], rho[p],
-                                  T + 3 * h, c.z);
+                                  T + 3 * h, c.z, c.opt->huber_delta);
         bad += (rho[p] > 0.0f) ? 0 : 1;
         for (int i = 0; i < n; i++) bad += (c.z[i] > 0.0f) ? 0 : 1;
     }
@@ -364,8 +366,11 @@ extern "C" void ba_default_options(BaOptions *o)
     o->initial_radius = 1e4f;
     o->min_relative_decrease = 1e-3f;
     o->min_inv_depth = 1e-3f;
+    o->huber_delta = 0.0f;
     o->fixed_kf = 0;
     o->store_w = 0;
+    o->max_ops = 0;
+    o->model_stop = 1;
 }
 
 extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const BaOptions *opt,
@@ -407,8 +412,17 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
         if (!(sse == sse) || sse > 3.0e38f) status = BA_ERR_NONFINITE;
         float radius = opt->initial_radius, decrease = 2.0f;
         bool need_build = true;
+        BaOpEstimate est = {0, 0};
+        ba_estimate_ops(P, opt, &est);
+        rep->est_ops = est.initial;
         while (status == BA_MAX_ITERATIONS && rep->iterations < opt->max_iterations) {
             const float mu = 1.0f / radius;
+            // do not start a pass that could overrun the budget
+            if (opt->max_ops > 0 && rep->est_ops + est.iteration > opt->max_ops) {
+                status = BA_BUDGET;
+                break;
+            }
+            rep->est_ops += est.iteration;
             if (need_build) {
                 build_reduced(c, &s->R[0][0], &s->t[0][0], s->inv_depth, mu);
                 rep->linearizations++;
@@ -426,10 +440,11 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
             rep->iterations++;
             bool accept = false;
             float sse_new = sse;
+            float model = -1.0f;
             if (!solve_reduced(c)) {
                 rep->ldlt_failures++;
             } else {
-                const float model = backsub(c, s, mu);
+                model = backsub(c, s, mu);
                 sse_new = evaluate(c, c.candR, c.candT, c.candRho, &behind_new);
                 if (behind_new > behind) {  // a step may not put more points behind cameras
                     rep->cheirality_rejects++;
@@ -459,11 +474,19 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                 const float cost = 0.5f * sse;
                 sse = sse_new;
                 if (dcost <= opt->function_tolerance * cost) status = BA_CONVERGED_FUNCTION;
+                rep->final_rejects = 0;
             } else {
+                rep->final_rejects++;
                 radius /= decrease;
                 decrease *= 2.0f;
                 if (radius < kMinRadius) status = BA_RADIUS_UNDERFLOW;
             }
+            // The step's predicted decrease is below the function tolerance: no step at
+            // this or a smaller radius can change the cost by more, and float32 cannot
+            // resolve the actual change reliably (E2: half the passes were such rejects).
+            if (opt->model_stop && status == BA_MAX_ITERATIONS && model >= 0.0f &&
+                model <= opt->function_tolerance * 0.5f * sse)
+                status = BA_CONVERGED_FUNCTION;
         }
         rep->final_sse = sse;
         to_world(s, c.nkf, opt->fixed_kf, Rf, tf);
@@ -473,6 +496,45 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     vio_arena_release(arena, mark);
     rep->status = status;
     return status;
+}
+
+extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEstimate *out)
+{
+    // Exact fit on the op-count build (E2: 6.6k windows, 3..11 KF, gauge KF 0/5/10;
+    // per-iteration cost from the difference of 2- and 1-iteration runs).
+    // Per iteration, (no loss | Huber):
+    //   linearize  (89|120) obs + (6|7) np + 63 k (k - 1)
+    //   schur      -94 obs + 300 obs_hf + 288 obs_tf + 72 blocks + 2 np - 12 np_hf + 12 k - 12
+    //   solve      LDL^T factor + solve, nv = 6 (k - 1)
+    //   backsub    (139|170) obs + 12 obs_tf + (16|17) np + 12 np_hf + 127 k - 126
+    //   eval       (29|32) obs + 8 np + 63 k (k - 1)
+    // Once: one evaluation + gauge shift to/from the fixed keyframe (63 k each).
+    // k = keyframes; obs_hf / obs_tf: observations whose host / target keyframe is free;
+    // np_hf: points with a free host; blocks: sum over points of m(m+1)/2, m = free
+    // keyframes touched by the point (host + targets).
+    const bool hub = o->huber_delta > 0.0f;
+    const unsigned long k = static_cast<unsigned long>(P->num_kf);
+    const unsigned long nv = 6 * (k - 1);
+    unsigned long obs = 0, obs_hf = 0, obs_tf = 0, blocks = 0;
+    for (int p = 0; p < P->num_points; p++) {
+        const bool hf = P->point_host[p] != o->fixed_kf;
+        unsigned long m = hf ? 1 : 0, tf = 0;
+        const int b = P->point_obs_begin[p], e = P->point_obs_begin[p + 1];
+        for (int i = b; i < e; i++) tf += P->obs_kf[i] != o->fixed_kf ? 1 : 0;
+        m += tf;
+        obs += static_cast<unsigned long>(e - b);
+        obs_tf += tf;
+        if (hf) obs_hf += static_cast<unsigned long>(e - b);
+        blocks += m * (m + 1) / 2;
+    }
+    const unsigned long np = static_cast<unsigned long>(P->num_points);
+    // ldlt_factor: sum_j 3j + (nv-1-j)(2j+1); ldlt_solve: 2 nv (nv-1) + nv
+    unsigned long ldlt = 2 * nv * (nv - 1) + nv;
+    for (unsigned long j = 0; j < nv; j++) ldlt += 3 * j + (nv - 1 - j) * (2 * j + 1);
+    out->initial = (hub ? 32 : 29) * obs + 8 * np + 63 * k * (k - 1) + 2 * 63 * k;
+    // phase sums; np_hf cancels (schur -12, backsub +12)
+    out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks +
+                     (hub ? 34 : 32) * np + 126 * k * k + 13 * k - 138 + ldlt;
 }
 
 extern "C" float ba_sse(const BaProblem *P, const BaState *s)

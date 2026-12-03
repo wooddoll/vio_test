@@ -307,11 +307,107 @@ static void test_ba()
     }
 }
 
+// ---- 4. Huber: kernel math and robustness to outliers ------------------------
+static void test_huber()
+{
+    // weight kernel vs definition
+    const int L = 4;
+    float r[2 * L] = {0.001f, 0.01f, -0.02f, 0.0f, 0.002f, 0.0f, 0.03f, 0.0f};
+    float Jr[2 * L], Jh[12 * L], Jt[12 * L];
+    for (int i = 0; i < 2 * L; i++) Jr[i] = 1.0f;
+    for (int i = 0; i < 12 * L; i++) Jh[i] = Jt[i] = 1.0f;
+    float r_in[2 * L];
+    std::memcpy(r_in, r, sizeof r);
+    const float delta = 0.005f;
+    vio::kern::obs_huber_weight(3, L, delta, r, Jr, Jh, Jt);
+    for (int i = 0; i < 3; i++) {
+        double s = (double)r_in[i] * r_in[i] + (double)r_in[L + i] * r_in[L + i];
+        double w = s <= delta * delta ? 1.0 : delta / std::sqrt(s);
+        CHECK(std::fabs(Jr[i] - std::sqrt(w)) < 1e-6 && std::fabs(r[i] - r_in[i] * std::sqrt(w)) < 1e-7, "huber weight %d", i);
+    }
+    // outliers: 5% of observations shifted by 0.05 (23 px); Huber should recover the poses
+    Synth s = make_synth(11, 150, 7, 1e-3);
+    std::mt19937 rng(8);
+    std::uniform_real_distribution<double> U(0, 1);
+    for (size_t k = 0; k < s.ou.size(); k++)
+        if (U(rng) < 0.05) s.ou[k] += 0.05f;
+    BaProblem P = problem_of(s);
+    std::vector<unsigned char> mem(1 << 20);
+    double err[2];
+    for (int robust = 0; robust <= 1; robust++) {
+        BaState st = s.truth;
+        std::vector<float> rho(s.rho_true);
+        st.inv_depth = rho.data();
+        VioArena arena;
+        vio_arena_init(&arena, mem.data(), mem.size());
+        BaOptions opt;
+        ba_default_options(&opt);
+        opt.huber_delta = robust ? 1.5f / 460.0f : 0.0f;
+        BaReport rep;
+        ba_solve(&P, &st, &arena, &opt, &rep);
+        double e = 0;
+        for (int k = 1; k < s.nkf; k++)
+            for (int i = 0; i < 3; i++) e = std::fmax(e, std::fabs(st.t[k][i] - s.truth.t[k][i]));
+        err[robust] = e;
+        std::printf("outliers, huber=%d: status %d, iters %d, max |t - t_true| = %.4f\n", robust, rep.status, rep.iterations, e);
+    }
+    CHECK(err[1] < 0.5 * err[0], "huber did not reduce pose error (%g vs %g)", err[1], err[0]);
+}
+
+// ---- 5. Op-cost model and budget stop ---------------------------------------
+static void test_budget()
+{
+    Synth s = make_synth(11, 150, 9, 1e-3);
+    BaProblem P = problem_of(s);
+    std::vector<unsigned char> mem(1 << 20);
+    for (int robust = 0; robust <= 1; robust++) {
+        auto run = [&](int max_iter, unsigned long max_ops, BaReport &rep, unsigned long long &counted) {
+            BaState st = s.truth;
+            std::vector<float> rho(s.rho_true);
+            st.inv_depth = rho.data();
+            VioArena arena;
+            vio_arena_init(&arena, mem.data(), mem.size());
+            BaOptions opt;
+            ba_default_options(&opt);
+            opt.huber_delta = robust ? 1.5f / 460.0f : 0.0f;
+            opt.max_iterations = max_iter;
+            opt.max_ops = max_ops;
+            vio_opcount_reset();
+            ba_solve(&P, &st, &arena, &opt, &rep);
+            counted = 0;
+            for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_EVAL; ph++)
+                counted += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
+        };
+        BaOptions o;
+        ba_default_options(&o);
+        o.huber_delta = robust ? 1.5f / 460.0f : 0.0f;
+        BaOpEstimate est;
+        ba_estimate_ops(&P, &o, &est);
+        BaReport rep;
+        unsigned long long counted;
+        run(1, 0, rep, counted);
+        CHECK(rep.est_ops == est.initial + est.iteration, "est_ops after one iteration");
+        if (vio_opcount_enabled()) {  // exact for an iteration without clamping
+            std::printf("op model (huber=%d): counted %llu, estimated %lu (status %d ok %d clamped %d ldlt %d cheir %d)\n", robust, counted, rep.est_ops, rep.status, rep.successful, rep.clamped, rep.ldlt_failures, rep.cheirality_rejects);
+            CHECK(counted == rep.est_ops, "op model not exact (%llu vs %lu)", counted, rep.est_ops);
+        }
+        run(50, 0, rep, counted);
+        CHECK(rep.iterations >= 2, "synthetic problem converged too fast for the budget test");
+        if (vio_opcount_enabled()) CHECK(counted <= rep.est_ops, "op model not an upper bound");
+        const unsigned long budget = est.initial + 2 * est.iteration - 1;  // room for one pass only
+        run(50, budget, rep, counted);
+        CHECK(rep.status == BA_BUDGET && rep.iterations == 1 && rep.est_ops <= budget,
+              "budget stop (status %d, iters %d)", rep.status, rep.iterations);
+    }
+}
+
 int main()
 {
     test_jacobians();
     test_ldlt();
     test_ba();
+    test_huber();
+    test_budget();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

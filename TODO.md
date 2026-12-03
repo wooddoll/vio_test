@@ -21,8 +21,9 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 - [x] E1 vision-only 윈도우 BA(core) + Ceres 기준 해 + 연산 수 계측 (`reports/E1.md`)
 - [ ] indoor_forward_7 #69(VINS가 scale을 잃은 윈도우, 역깊이 하한에 붙은 점 56개): SSE 비율 1.0154에서 radius underflow. 하한에 붙은 점이 많을 때 LM 모델이 맞지 않는 원인 확인(active set 판정, float32 정밀도)
-- [ ] (E2) 반복 상한 4/8/16 + warm start, Huber(IRLS)를 "깨끗하지 않음" 세트 154개 포함해 평가
-- [ ] (E2) 거부된 step에서 Jacobian 재사용(현재는 매 시도마다 축소 시스템을 처음부터 생성)
+- [x] (E2) 반복 상한 4/8/16/50, Huber(IRLS), 연산 비용 모델(정확, 상한) + 연산 예산 조기 종료, 예측 감소 종료(`model_stop`) (`reports/E2.md`). 권장: 예산 10 M mul+add, Huber 1.5 px
+- [ ] (E3) core 자신의 이전 해로 시작하는 warm start 측정(윈도우를 이어서 푸는 파이프라인 필요)
+- [ ] (E2 후속) 거부된 step에서 선형화 재사용(현재는 매 시도마다 축소 시스템을 처음부터 생성). 남은 거부 비율 14~19%, MH_02 #72처럼 초기 radius가 커서 처음 몇 step이 모두 거부되는 경우 포함
 - [ ] (E2/E3) Schur 누적 비용 절감: 현재 solve 연산의 60%. 점마다 (관측 수 + 1)²/2개 6×6 블록 rank-1 갱신
 
 ## E4 frontend (dev_plan E4에 반영됨)

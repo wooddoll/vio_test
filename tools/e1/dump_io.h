@@ -117,6 +117,28 @@ inline bool load_case(const std::string &dir, WindowCase &c, std::string &err)
     return true;
 }
 
+// Keep only the first nkeep keyframes (op-model experiments): drops observations in
+// removed keyframes, points hosted there and points left without observations.
+inline void truncate_kf(WindowCase &c, int nkeep)
+{
+    if (nkeep >= c.num_kf) return;
+    WindowCase o = c;
+    o.host.clear(); o.rho.clear(); o.px.clear(); o.py.clear();
+    o.begin.assign(1, 0); o.okf.clear(); o.ou.clear(); o.ov.clear();
+    for (size_t p = 0; p < c.host.size(); p++) {
+        if (c.host[p] >= nkeep) continue;
+        const size_t n0 = o.okf.size();
+        for (int k = c.begin[p]; k < c.begin[p + 1]; k++)
+            if (c.okf[k] < nkeep) { o.okf.push_back(c.okf[k]); o.ou.push_back(c.ou[k]); o.ov.push_back(c.ov[k]); }
+        if (o.okf.size() == n0) continue;
+        o.host.push_back(c.host[p]); o.rho.push_back(c.rho[p]); o.px.push_back(c.px[p]); o.py.push_back(c.py[p]);
+        o.begin.push_back(static_cast<int32_t>(o.okf.size()));
+    }
+    o.num_kf = nkeep;
+    o.poses.resize(size_t(nkeep) * 12);
+    c = o;
+}
+
 inline std::vector<std::string> find_cases(const std::string &root)
 {
     namespace fs = std::filesystem;
@@ -133,10 +155,11 @@ inline std::vector<std::string> find_cases(const std::string &root)
 
 // Double-precision residuals of a float state (evaluation only).
 struct EvalD {
-    double sse = 0;
+    double sse = 0;   // plain sum of squared residuals
+    double cost = 0;  // sum of rho(|r|^2): Huber if delta > 0, else = sse
     int behind = 0, nonpos_rho = 0;
 };
-inline EvalD eval_double(const WindowCase &c, const BaState &s)
+inline EvalD eval_double(const WindowCase &c, const BaState &s, double delta = 0)
 {
     EvalD e;
     const int np = static_cast<int>(c.host.size());
@@ -154,7 +177,9 @@ inline EvalD eval_double(const WindowCase &c, const BaState &s)
                 X[i] = s.R[t][3 * i] * Y[0] + s.R[t][3 * i + 1] * Y[1] + s.R[t][3 * i + 2] * Y[2] + rho * s.t[t][i];
             if (!(X[2] > 0)) e.behind++;
             const double r0 = X[0] / X[2] - c.ou[k], r1 = X[1] / X[2] - c.ov[k];
-            e.sse += r0 * r0 + r1 * r1;
+            const double sq = r0 * r0 + r1 * r1;
+            e.sse += sq;
+            e.cost += (delta > 0 && sq > delta * delta) ? 2 * delta * std::sqrt(sq) - delta * delta : sq;
         }
     }
     return e;

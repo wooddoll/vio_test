@@ -1,6 +1,14 @@
 // E1 runner: core ba_solve (float32) vs Ceres reference (double) on VINS window dumps.
 //
-//   e1_run <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X] [--no-ref]
+//   e1_run <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X]
+//          [--huber D] [--no-ref] [--keep-kf N]
+// --max-ops X: op budget (BaOptions.max_ops)
+// --fixed-kf K: gauge keyframe (op-model fitting)
+// --keep-kf N: keep only the first N keyframes of each window (op-model fitting)
+//
+// --huber D: Huber loss with threshold D on |r| (normalized plane) in both solvers
+// (core: IRLS, Ceres: HuberLoss). sse_* columns then hold the robust cost sum rho(|r|^2);
+// init_rms_px is always the plain RMS.
 //
 // dump_root holds <SEQ>/windows/<case>/ (results/E0/vins_mono_r4). Both solvers start
 // from the dumped initial state and minimize the same residual (vio/ba.h) without loss;
@@ -50,7 +58,7 @@ struct RefResult {
     double us = 0;
 };
 
-RefResult solve_reference(const WindowCase &c, double min_inv_depth)
+RefResult solve_reference(const WindowCase &c, double min_inv_depth, double huber)
 {
     const int nkf = c.num_kf, np = static_cast<int>(c.host.size());
     std::vector<double> q(4 * nkf), t(3 * nkf), rho(c.rho.begin(), c.rho.end());
@@ -81,7 +89,8 @@ RefResult solve_reference(const WindowCase &c, double min_inv_depth)
             const int tk = c.okf[k];
             auto *cost = new ceres::AutoDiffCostFunction<ReprojCost, 2, 4, 3, 4, 3, 1>(
                 new ReprojCost(c.px[p], c.py[p], c.ou[k], c.ov[k]));
-            problem.AddResidualBlock(cost, nullptr, &q[4 * h], &t[3 * h], &q[4 * tk], &t[3 * tk], &rho[p]);
+            ceres::LossFunction *loss = huber > 0 ? new ceres::HuberLoss(huber) : nullptr;
+            problem.AddResidualBlock(cost, loss, &q[4 * h], &t[3 * h], &q[4 * tk], &t[3 * tk], &rho[p]);
         }
     }
     problem.SetParameterBlockConstant(&q[0]);
@@ -109,7 +118,8 @@ RefResult solve_reference(const WindowCase &c, double min_inv_depth)
             const ReprojCost f(c.px[p], c.py[p], c.ou[k], c.ov[k]);
             double r[2];
             f(&q[4 * h], &t[3 * h], &q[4 * tk], &t[3 * tk], &rho[p], r);
-            res.sse += r[0] * r[0] + r[1] * r[1];
+            const double sq = r[0] * r[0] + r[1] * r[1];
+            res.sse += (huber > 0 && sq > huber * huber) ? 2 * huber * std::sqrt(sq) - huber * huber : sq;
             // cheirality in the target camera
             Eigen::Map<const Eigen::Quaterniond> Qh(&q[4 * h]), Qt(&q[4 * tk]);
             Eigen::Vector3d cc(c.px[p] - rho[p] * t[3 * h], c.py[p] - rho[p] * t[3 * h + 1], 1 - rho[p] * t[3 * h + 2]);
@@ -128,7 +138,7 @@ const VioPhase kBaPhases[] = {VIO_PHASE_BA_LINEARIZE, VIO_PHASE_BA_SCHUR, VIO_PH
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X] [--no-ref]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X] [--huber D] [--no-ref] [--keep-kf N] [--max-ops X] [--fixed-kf K]\n", argv[0]);
         return 2;
     }
     const std::string root = argv[1], out = argv[2];
@@ -136,11 +146,18 @@ int main(int argc, char **argv)
     ba_default_options(&opt);
     size_t arena_kb = 512;
     bool run_ref = true;
+    int keep_kf = 0;
     for (int i = 3; i < argc; i++) {
         if (!std::strcmp(argv[i], "--store-w")) opt.store_w = 1;
         else if (!std::strcmp(argv[i], "--no-ref")) run_ref = false;
         else if (!std::strcmp(argv[i], "--max-iter") && i + 1 < argc) opt.max_iterations = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--min-inv-depth") && i + 1 < argc) opt.min_inv_depth = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--huber") && i + 1 < argc) opt.huber_delta = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--max-ops") && i + 1 < argc) opt.max_ops = static_cast<unsigned long>(std::strtod(argv[++i], nullptr));
+        else if (!std::strcmp(argv[i], "--model-stop")) opt.model_stop = 1;
+        else if (!std::strcmp(argv[i], "--no-model-stop")) opt.model_stop = 0;
+        else if (!std::strcmp(argv[i], "--fixed-kf") && i + 1 < argc) opt.fixed_kf = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--keep-kf") && i + 1 < argc) keep_kf = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--arena-kb") && i + 1 < argc) arena_kb = std::strtoul(argv[++i], nullptr, 10);
         else { std::fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
@@ -148,8 +165,8 @@ int main(int argc, char **argv)
     std::vector<unsigned char> mem(arena_kb * 1024);
     FILE *f = std::fopen(out.c_str(), "w");
     if (!f) { std::perror(out.c_str()); return 1; }
-    std::fprintf(f, "seq,case,num_kf,num_points,num_obs,init_rms_px,init_behind,sse_init,"
-                    "core_status,core_iters,core_ok,core_ldlt_fail,core_cheir_rej,core_clamped,core_lin,"
+    std::fprintf(f, "seq,case,num_kf,num_points,num_obs,blocks,msum,obs_hf,obs_tf,obs_htf,pts_hf,est_iter_ops,est_init_ops,init_rms_px,init_behind,sse_init,"
+                    "core_status,core_iters,core_ok,core_ldlt_fail,core_cheir_rej,core_clamped,core_lin,core_final_rej,core_est_ops,"
                     "sse_core,sse_core_f32,core_behind,core_nonpos_rho,arena_peak,t_core_us");
     if (run_ref) std::fprintf(f, ",sse_ref,ref_iters,ref_term,ref_behind,ref_nonpos_rho,t_ref_us,ratio");
     if (ops)
@@ -167,12 +184,34 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "skip %s: %s\n", dir.c_str(), err.c_str());
             continue;
         }
+        if (keep_kf > 0) truncate_kf(c, keep_kf);
         if (c.okf.empty()) continue;
         std::vector<float> rho;
         BaState st = c.state(rho);
-        const EvalD e0 = eval_double(c, st);
+        const EvalD e0 = eval_double(c, st, opt.huber_delta);
+        // Structural counts for the op-cost model (fixed keyframe = opt.fixed_kf):
+        //   obs_hf/obs_tf/obs_htf: observations with free host / free target / both free
+        //   blocks: sum over points of m(m+1)/2, m = touched free keyframes (Schur pairs)
+        //   msum: sum of m;  pts_hf: points with a free host
+        long blocks = 0, msum = 0, obs_hf = 0, obs_tf = 0, obs_htf = 0, pts_hf = 0;
+        for (size_t p = 0; p + 1 < c.begin.size(); p++) {
+            const bool hf = c.host[p] != opt.fixed_kf;
+            long m = hf ? 1 : 0;
+            pts_hf += hf ? 1 : 0;
+            for (int k = c.begin[p]; k < c.begin[p + 1]; k++) {
+                const bool tf = c.okf[k] != opt.fixed_kf;
+                m += tf ? 1 : 0;
+                obs_hf += hf ? 1 : 0;
+                obs_tf += tf ? 1 : 0;
+                obs_htf += (hf && tf) ? 1 : 0;
+            }
+            blocks += m * (m + 1) / 2;
+            msum += m;
+        }
         const double init_rms_px = std::sqrt(e0.sse / c.okf.size()) * 460.0;
         const BaProblem P = c.problem();
+        BaOpEstimate est;
+        ba_estimate_ops(&P, &opt, &est);
         VioArena arena;
         vio_arena_init(&arena, mem.data(), mem.size());
         BaReport rep;
@@ -180,16 +219,17 @@ int main(int argc, char **argv)
         const auto t0 = std::chrono::steady_clock::now();
         ba_solve(&P, &st, &arena, &opt, &rep);
         const double t_core = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        const EvalD e1 = eval_double(c, st);
-        std::fprintf(f, "%s,%s,%d,%zu,%zu,%.4f,%d,%.9e,%d,%d,%d,%d,%d,%d,%d,%.9e,%.9e,%d,%d,%zu,%.1f",
-                     c.seq.c_str(), c.name.c_str(), c.num_kf, c.host.size(), c.okf.size(), init_rms_px,
-                     e0.behind, e0.sse, rep.status, rep.iterations, rep.successful, rep.ldlt_failures,
-                     rep.cheirality_rejects, rep.clamped, rep.linearizations, e1.sse, static_cast<double>(rep.final_sse),
+        const EvalD e1 = eval_double(c, st, opt.huber_delta);
+        std::fprintf(f, "%s,%s,%d,%zu,%zu,%ld,%ld,%ld,%ld,%ld,%ld,%lu,%lu,%.4f,%d,%.9e,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%.9e,%.9e,%d,%d,%zu,%.1f",
+                     c.seq.c_str(), c.name.c_str(), c.num_kf, c.host.size(), c.okf.size(), blocks, msum, obs_hf, obs_tf,
+                     obs_htf, pts_hf, est.iteration, est.initial, init_rms_px,
+                     e0.behind, e0.cost, rep.status, rep.iterations, rep.successful, rep.ldlt_failures,
+                     rep.cheirality_rejects, rep.clamped, rep.linearizations, rep.final_rejects, rep.est_ops, e1.cost, static_cast<double>(rep.final_sse),
                      e1.behind, e1.nonpos_rho, rep.arena_used_peak, t_core);
         if (run_ref) {
-            const RefResult r = solve_reference(c, opt.min_inv_depth);
+            const RefResult r = solve_reference(c, opt.min_inv_depth, opt.huber_delta);
             std::fprintf(f, ",%.9e,%d,%d,%d,%d,%.1f,%.9f", r.sse, r.iterations, r.termination, r.behind,
-                         r.nonpos_rho, r.us, r.sse > 0 ? e1.sse / r.sse : 1.0);
+                         r.nonpos_rho, r.us, r.sse > 0 ? e1.cost / r.sse : 1.0);
         }
         if (ops) {
             const VioOpCount *tab = vio_opcount_table();

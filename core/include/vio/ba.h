@@ -6,7 +6,8 @@
  *               on the host's normalized image plane (fixed)
  * Residual of a target observation (u, v) of point p in keyframe t != h:
  *   X' = R_th (b_p - rho_p t_h) + rho_p t_t,   R_th = R_t R_h^T
- *   r  = (X'_x / X'_z - u,  X'_y / X'_z - v)        (normalized image plane, no loss)
+ *   r  = (X'_x / X'_z - u,  X'_y / X'_z - v)        (normalized image plane)
+ * Cost: sum over observations of rho(|r|^2), rho = identity or Huber (IRLS).
  * X' is rho_p times the point in camera t, so the projection is unchanged and the
  * residual is linear in rho_p before the division.
  * Pose update (left, decoupled): R <- Exp(w) R,  t <- t + v.  One keyframe is fixed;
@@ -56,9 +57,16 @@ typedef struct BaOptions {
                                   at the bound whose gradient points outward is held fixed for
                                   that step (active set). 0 disables; then steps with rho <= 0
                                   are rejected */
+    float huber_delta;         /* Huber threshold on |r| (normalized plane); 0 = plain least
+                                  squares. VINS-equivalent: 1.5 px / 460 px = 0.00326 */
     int fixed_kf;              /* gauge: this keyframe's pose is held fixed (0) */
     int store_w;               /* 1: keep W (pose-point blocks) for back-substitution
                                   instead of recomputing Jacobians (E1 comparison) */
+    int model_stop;            /* 1: also converge when a step's predicted cost decrease is
+                                  <= function_tolerance * cost, accepted or not (default 1;
+                                  E1 ran with 0) */
+    unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
+                                  iteration is not started if it could exceed it. 0 = off */
 } BaOptions;
 
 typedef enum BaStatus {
@@ -66,6 +74,7 @@ typedef enum BaStatus {
     BA_CONVERGED_GRADIENT = 1,
     BA_MAX_ITERATIONS = 2,
     BA_RADIUS_UNDERFLOW = 3,
+    BA_BUDGET = 4,              /* stopped by max_ops (state is the last accepted one) */
     BA_ERR_INPUT = -1,
     BA_ERR_ARENA = -2,
     BA_ERR_NONFINITE = -3
@@ -80,8 +89,10 @@ typedef struct BaReport {
                               a camera (or points with rho <= 0) */
     int clamped;           /* inverse depths raised to min_inv_depth (initial + accepted steps) */
     int linearizations;    /* passes over all observations building the reduced system */
-    float initial_sse;     /* sum of squared residuals */
+    float initial_sse;     /* cost: sum of rho(|r|^2) (= SSE without loss) */
     float final_sse;
+    int final_rejects;     /* rejected steps after the last accepted one */
+    unsigned long est_ops; /* model mul+add spent (initial evaluation + passes), upper bound */
     size_t arena_used_peak;/* bytes, from the arena high-water mark during the solve */
 } BaReport;
 
@@ -91,6 +102,17 @@ void ba_default_options(BaOptions *opt);
  * All work buffers come from arena; nothing is allocated otherwise. */
 int ba_solve(const BaProblem *problem, BaState *state, VioArena *arena,
              const BaOptions *options, BaReport *report);
+
+/* Op-cost model (mul+add of the float kernels), fitted exactly in E2 (reports/E2.md):
+ *   iteration = linearization + Schur accumulation + LDL^T + back-substitution + evaluation
+ *   initial   = one evaluation + gauge shift to/from the fixed keyframe (once per solve)
+ * Exact when no point is at its active bound, no LDL^T fails and store_w = 0; an upper
+ * bound otherwise (those skip work), and for a final pass that stops on the gradient test. Integer work on the problem structure only. */
+typedef struct BaOpEstimate {
+    unsigned long iteration;
+    unsigned long initial;
+} BaOpEstimate;
+void ba_estimate_ops(const BaProblem *problem, const BaOptions *options, BaOpEstimate *out);
 
 /* Sum of squared residuals at state (float, same residual as ba_solve). Uses no arena. */
 float ba_sse(const BaProblem *problem, const BaState *state);
