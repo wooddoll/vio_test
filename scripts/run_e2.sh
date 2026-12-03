@@ -2,10 +2,11 @@
 # E2: real-time policy for the core BA on the E1 window dumps.
 #   - Ceres reference once per loss (cap-independent)
 #   - iteration caps 4 / 8 / 16 / 50, without loss and with Huber (VINS-equivalent 1.5 px);
-#     cap 50 also without the predicted-decrease stop (BaOptions.model_stop = 0, as in E1)
+#     cap 50 also without the predicted-decrease stop (BaOptions.model_stop = 0, as in E1),
+#     with stored W, and with linearization reuse after rejected steps (reuse_linearization)
 #   - op-cost model fit data: 1- and 2-iteration op counts with 3..11 keyframes and
 #     gauge keyframe 0 / 5 / 10 (results/E2/opmodel)
-#   - op-budget early stop (BaOptions.max_ops)
+#   - op-budget early stop (BaOptions.max_ops), without and with linearization reuse
 #   - summary (tools/e2_summary.py)
 #
 #   scripts/run_e2.sh [DUMP_ROOT]      # default results/E0/vins_mono_r4
@@ -39,6 +40,8 @@ if has ref; then run2 \$B/e1_run \$O/ref_LOSS; fi
 if has caps; then
   for it in 4 8 16 50; do run2 \$B/e1_ops \$O/ops_LOSS_it\$it --no-ref --max-iter \$it; done
   run2 \$B/e1_ops \$O/ops_LOSS_it50_nomstop --no-ref --no-model-stop
+  run2 \$B/e1_ops \$O/ops_LOSS_it50_storew --no-ref --store-w
+  run2 \$B/e1_ops \$O/ops_LOSS_it50_reuse --no-ref --reuse
 fi
 if has model; then
   for it in 1 2; do
@@ -48,7 +51,10 @@ if has model; then
   done
 fi
 if has budget; then
-  for b in $BUDGETS; do run2 \$B/e1_ops \$O/ops_LOSS_budget\$b --no-ref --max-ops \$b; done
+  for b in $BUDGETS; do
+    run2 \$B/e1_ops \$O/ops_LOSS_budget\$b --no-ref --max-ops \$b
+    run2 \$B/e1_ops \$O/ops_LOSS_budget\${b}_reuse --no-ref --max-ops \$b --reuse
+  done
 fi
 if has summary; then python3 /vio_test/tools/e2_summary.py \$O > \$O/summary.md; fi
 "

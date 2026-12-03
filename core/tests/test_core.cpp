@@ -401,6 +401,46 @@ static void test_budget()
     }
 }
 
+// ---- 6. Linearization reuse after rejected steps --------------------------------
+static void test_reuse()
+{
+    Synth s = make_synth(11, 150, 11, 1e-3);
+    // perturb poses so the solve takes several steps, some rejected
+    for (int k = 1; k < s.nkf; k++) s.truth.t[k][0] += 0.05f * (k % 3 - 1);
+    BaProblem P = problem_of(s);
+    std::vector<unsigned char> mem(1 << 20);
+    float cost[2];
+    for (int reuse = 0; reuse <= 1; reuse++) {
+        BaState st = s.truth;
+        std::vector<float> rho(s.rho_true);
+        st.inv_depth = rho.data();
+        VioArena arena;
+        vio_arena_init(&arena, mem.data(), mem.size());
+        BaOptions opt;
+        ba_default_options(&opt);
+        opt.reuse_linearization = reuse;
+        opt.initial_radius = 1e8f;  // force early rejections
+        BaReport rep;
+        vio_opcount_reset();
+        ba_solve(&P, &st, &arena, &opt, &rep);
+        unsigned long long counted = 0;
+        for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_EVAL; ph++)
+            counted += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
+        cost[reuse] = rep.final_sse;
+        std::printf("reuse=%d: status %d, iters %d (ok %d, ldlt fail %d, clamped %d), lin %d, sse %.3e, ops %llu est %lu, arena %zu\n", reuse,
+                    rep.status, rep.iterations, rep.successful, rep.ldlt_failures, rep.clamped, rep.linearizations, rep.final_sse, counted, rep.est_ops,
+                    rep.arena_used_peak);
+        CHECK(rep.status == BA_CONVERGED_FUNCTION, "reuse=%d did not converge", reuse);
+        if (reuse) CHECK(rep.linearizations == rep.successful + 1 || rep.linearizations == rep.successful,
+                         "reuse: linearizations %d vs accepted %d", rep.linearizations, rep.successful);
+        if (vio_opcount_enabled()) {
+            CHECK(counted <= rep.est_ops, "reuse=%d: op model not an upper bound", reuse);
+            if (rep.clamped == 0 && rep.ldlt_failures == 0) CHECK(counted == rep.est_ops, "reuse=%d: op model not exact (%llu vs %lu)", reuse, counted, rep.est_ops);
+        }
+    }
+    CHECK(std::fabs(cost[1] - cost[0]) <= 1e-3f * cost[0] + 1e-12f, "reuse changed the solution cost (%g vs %g)", cost[1], cost[0]);
+}
+
 int main()
 {
     test_jacobians();
@@ -408,6 +448,7 @@ int main()
     test_ba();
     test_huber();
     test_budget();
+    test_reuse();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

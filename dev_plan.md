@@ -100,7 +100,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 역깊이 하한: E1에서 구현함. E2에서는 하한 값과 Huber의 상호작용을 본다.
   - 연산 예산(연산 수 상한)을 초과하면 조기 종료한다.
 - **완료 기준:** 반복 상한별 SSE 열화 분포와 연산 수 꼬리(p99, max)를 보고하고, 권장 설정을 제시한다.
-- **결과(`reports/E2.md`):** 연산 비용 모델 `ba_estimate_ops`(문제 구조만으로 반복 1회 비용을 계산, 계측 빌드와 정확히 일치하거나 상한)와 예산 조기 종료 `max_ops`, 예측 감소 종료 `model_stop`(평균 연산 −36~52%, 정확도 동일)을 넣었다. 권장 설정은 예산 10 M mul+add(주요 세트 비율 p99 ≤ 1.001), Huber 1.5 px. warm start는 덤프 초기값이 이미 VINS warm start라서 core 자체 warm start는 E3에서 본다.
+- **결과(`reports/E2.md`):** 연산 비용 모델 `ba_estimate_ops`(문제 구조만으로 반복 1회 비용을 계산, 계측 빌드와 정확히 일치하거나 상한)와 예산 조기 종료 `max_ops`, 예측 감소 종료 `model_stop`(평균 연산 −36~52%, 정확도 동일)과 거부 step 선형화 재사용 `reuse_linearization`(추가로 평균 −16~20%, 최악 −27~34%, arena 27 → 80 KB)을 넣었다. 권장 설정은 예산 10 M mul+add(주요 세트 비율 p99 ≤ 1.001), Huber 1.5 px. warm start는 덤프 초기값이 이미 VINS warm start라서 core 자체 warm start는 E3에서 본다.
 
 ### E3. IMU + marginalization (core 백엔드 완성)
 

@@ -26,6 +26,7 @@ import pandas as pd
 
 PHASES = ["ba_linearize", "ba_schur", "ba_solve", "ba_backsub", "ba_eval"]
 KEY = ["seq", "case"]
+VARIANT = {"": "", "nomstop": "no model_stop", "storew": "store_w", "reuse": "reuse"}
 STATUS = {0: "func", 1: "grad", 2: "max_iter", 3: "radius", 4: "budget", -1: "err_input", -2: "err_arena", -3: "err_nonfinite"}
 
 
@@ -99,10 +100,11 @@ def main():
     caps, budgets = [], []
     for loss in ("none", "huber"):
         for f in d.glob(f"ops_{loss}_it*.csv"):
-            m = re.search(r"_it(\d+)(_nomstop)?\.csv", f.name)
-            caps.append((loss, (int(m.group(1)), bool(m.group(2))), load(f, refs[loss])))
+            m = re.search(r"_it(\d+)(?:_(\w+))?\.csv", f.name)
+            caps.append((loss, (int(m.group(1)), m.group(2) or ""), load(f, refs[loss])))
         for f in d.glob(f"ops_{loss}_budget*.csv"):
-            budgets.append((loss, float(re.search(r"_budget([0-9.e+]+)\.csv", f.name).group(1)), load(f, refs[loss])))
+            m = re.search(r"_budget([0-9.e+]+?)(?:_(\w+))?\.csv", f.name)
+            budgets.append((loss, (float(m.group(1)), m.group(2) or ""), load(f, refs[loss])))
     caps.sort(key=lambda t: (t[0] != "none", t[1]))
     budgets.sort(key=lambda t: (t[0] != "none", t[1]))
     base = caps[0][2]
@@ -110,17 +112,18 @@ def main():
       f"well-posed not clean {int((base.wellposed & ~base.clean).sum())}\n")
     p("## Iteration caps\n")
     p("model_stop = 1 (default) unless marked: a step whose predicted decrease is <= function_tolerance x cost "
-      "ends the solve. 'no model_stop' is the E1 behaviour.\n")
+      "ends the solve. 'no model_stop' is the E1 behaviour. 'store_w': W kept for back-substitution. "
+      "'reuse': reuse_linearization = 1 (after a rejected step only the Schur elimination is redone).\n")
     for set_name, sel in [("main set (clean, well-posed)", lambda x: x[x.clean]),
                           ("well-posed, not clean", lambda x: x[x.wellposed & ~x.clean])]:
-        table(p, [(loss, f"it{n[0]}" + (" no model_stop" if n[1] else ""), sel(df)) for loss, n, df in caps], set_name)
+        table(p, [(loss, f"it{n[0]} {VARIANT[n[1]]}".strip(), sel(df)) for loss, n, df in caps], set_name)
     if budgets:
         p("## Op budget (max_ops, max_iterations 50)\n")
         p("Budget in mul+add of the BA phases. The solver does not start a pass whose estimate would "
           "overrun the budget, so `Mop max` stays at or below the budget.\n")
         for set_name, sel in [("main set (clean, well-posed)", lambda x: x[x.clean]),
                               ("well-posed, not clean", lambda x: x[x.wellposed & ~x.clean])]:
-            table(p, [(loss, f"{b / 1e6:g} M", sel(df)) for loss, b, df in budgets], set_name)
+            table(p, [(loss, f"{b[0] / 1e6:g} M {VARIANT[b[1]]}".strip(), sel(df)) for loss, b, df in budgets], set_name)
     opmodel(p, d)
     print("\n".join(out))
 

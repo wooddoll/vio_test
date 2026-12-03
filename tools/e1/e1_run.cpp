@@ -3,6 +3,7 @@
 //   e1_run <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X]
 //          [--huber D] [--no-ref] [--keep-kf N]
 // --max-ops X: op budget (BaOptions.max_ops)
+// --reuse: reuse_linearization = 1
 // --fixed-kf K: gauge keyframe (op-model fitting)
 // --keep-kf N: keep only the first N keyframes of each window (op-model fitting)
 //
@@ -138,7 +139,7 @@ const VioPhase kBaPhases[] = {VIO_PHASE_BA_LINEARIZE, VIO_PHASE_BA_SCHUR, VIO_PH
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X] [--huber D] [--no-ref] [--keep-kf N] [--max-ops X] [--fixed-kf K]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <dump_root> <out.csv> [--store-w] [--max-iter N] [--arena-kb K] [--min-inv-depth X] [--huber D] [--no-ref] [--keep-kf N] [--max-ops X] [--fixed-kf K] [--reuse]\n", argv[0]);
         return 2;
     }
     const std::string root = argv[1], out = argv[2];
@@ -154,6 +155,7 @@ int main(int argc, char **argv)
         else if (!std::strcmp(argv[i], "--min-inv-depth") && i + 1 < argc) opt.min_inv_depth = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--huber") && i + 1 < argc) opt.huber_delta = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--max-ops") && i + 1 < argc) opt.max_ops = static_cast<unsigned long>(std::strtod(argv[++i], nullptr));
+        else if (!std::strcmp(argv[i], "--reuse")) opt.reuse_linearization = 1;
         else if (!std::strcmp(argv[i], "--model-stop")) opt.model_stop = 1;
         else if (!std::strcmp(argv[i], "--no-model-stop")) opt.model_stop = 0;
         else if (!std::strcmp(argv[i], "--fixed-kf") && i + 1 < argc) opt.fixed_kf = std::atoi(argv[++i]);

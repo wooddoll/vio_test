@@ -65,6 +65,9 @@ typedef struct BaOptions {
     int model_stop;            /* 1: also converge when a step's predicted cost decrease is
                                   <= function_tolerance * cost, accepted or not (default 1;
                                   E1 ran with 0) */
+    int reuse_linearization;   /* 1: keep the undamped blocks (W, H_pp, b_p, H_cc) of a pass;
+                                  after a rejected step only the Schur elimination with the
+                                  new damping is redone (arena + W + nv^2 floats) */
     unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
                                   iteration is not started if it could exceed it. 0 = off */
 } BaOptions;
@@ -106,11 +109,12 @@ int ba_solve(const BaProblem *problem, BaState *state, VioArena *arena,
 /* Op-cost model (mul+add of the float kernels), fitted exactly in E2 (reports/E2.md):
  *   iteration = linearization + Schur accumulation + LDL^T + back-substitution + evaluation
  *   initial   = one evaluation + gauge shift to/from the fixed keyframe (once per solve)
- * Exact when no point is at its active bound, no LDL^T fails and store_w = 0; an upper
+ * Exact when no point is at its active bound and no LDL^T fails; an upper
  * bound otherwise (those skip work), and for a final pass that stops on the gradient test. Integer work on the problem structure only. */
 typedef struct BaOpEstimate {
-    unsigned long iteration;
+    unsigned long iteration; /* pass with linearization */
     unsigned long initial;
+    unsigned long reuse;     /* pass after a rejected step with reuse_linearization */
 } BaOpEstimate;
 void ba_estimate_ops(const BaProblem *problem, const BaOptions *options, BaOpEstimate *out);
 

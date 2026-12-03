@@ -38,8 +38,10 @@ struct Ctx {
     float *Rth, *tth, *tt, *u, *v, *r, *Jr, *Jh, *Jt, *z, *wt;
     int *vt;
     float wh[6];
-    // store_w buffers
+    // store_w buffers (also used by reuse_linearization)
     float *sHpp, *sBp, *sWh, *sWt;
+    bool keep_w;  // store_w || reuse_linearization
+    float *Hcc;   // reuse_linearization: undamped pose block (upper triangle) of the last pass
     // candidate state
     float *candR, *candT, *candRho;
     float max_abs_bp;  // projected gradient over free points
@@ -98,8 +100,12 @@ bool alloc(Ctx &c, VioArena *a)
     bool ok = c.pairR && c.pairT && c.S && c.gs && c.gc && c.dc && c.delta && c.ldl_d &&
               c.ldl_inv && c.ldl_tmp && c.Rth && c.tth && c.tt && c.u && c.v && c.r && c.Jr &&
               c.Jh && c.Jt && c.z && c.wt && c.vt && c.candR && c.candT && c.candRho && c.active;
-    c.sHpp = c.sBp = c.sWh = c.sWt = nullptr;
-    if (ok && c.opt->store_w) {
+    c.sHpp = c.sBp = c.sWh = c.sWt = c.Hcc = nullptr;
+    if (ok && c.opt->reuse_linearization) {
+        c.Hcc = arena_array<float>(a, nv * nv);
+        ok = c.Hcc != nullptr;
+    }
+    if (ok && c.keep_w) {
         c.sHpp = arena_array<float>(a, np);
         c.sBp = arena_array<float>(a, np);
         c.sWh = arena_array<float>(a, np * 6);
@@ -165,13 +171,39 @@ int gather(Ctx &c, int p, const float *T)
     return n;
 }
 
+// reuse_linearization: S = Hcc - sum_p W_p W_p^T / (hpp + mu D_p) + mu D_c, gs = gc - ...
+// from the stored undamped blocks of the last pass. A rejected step only changes mu, so
+// it repeats this instead of linearizing again.
+void reduce_damped(Ctx &c, float mu_f)
+{
+    PhaseScope ps(VIO_PHASE_BA_SCHUR);
+    const BaProblem *P = c.P;
+    const int nv = c.nv;
+    const real mu = mu_f;
+    memcpy(c.S, c.Hcc, sizeof(float) * nv * nv);
+    memcpy(c.gs, c.gc, sizeof(float) * nv);
+    for (int p = 0; p < c.np; p++) {
+        if (c.active[p]) continue;
+        const int b = P->point_obs_begin[p], n = P->point_obs_begin[p + 1] - b;
+        for (int i = 0; i < n; i++) c.vt[i] = c.var_off[P->obs_kf[b + i]];
+        const real hd = real(c.sHpp[p]) + mu * clampd(c.sHpp[p]);
+        const real inv = real(1.0f) / hd;
+        kern::schur_rank1(n, c.var_off[P->point_host[p]], c.vt, c.sWh + 6 * p, c.sWt + 6 * b, to_f(inv),
+                          c.sBp[p], nv, c.S, c.gs);
+    }
+    for (int i = 0; i < nv; i++) {
+        const int k = i * nv + i;
+        c.S[k] = to_f(real(c.S[k]) + mu * clampd(c.dc[i]));
+    }
+}
+
 // One pass: reduced system S, gs (Schur rhs), gc, dc with damping mu.
 void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, float mu_f)
 {
     const BaProblem *P = c.P;
     const int nv = c.nv, L = c.L;
     const real mu = mu_f;
-    memset(c.S, 0, sizeof(float) * nv * nv);
+    memset(c.Hcc ? c.Hcc : c.S, 0, sizeof(float) * nv * nv);
     memset(c.gs, 0, sizeof(float) * nv);
     memset(c.gc, 0, sizeof(float) * nv);
     memset(c.dc, 0, sizeof(float) * nv);
@@ -192,26 +224,30 @@ void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, flo
         }
         PhaseScope ps(VIO_PHASE_BA_SCHUR);
         float hpp, bp;
-        float *wt = c.opt->store_w ? c.sWt + 6 * P->point_obs_begin[p] : c.wt;
-        float *wh = c.opt->store_w ? c.sWh + 6 * p : c.wh;
+        float *wt = c.keep_w ? c.sWt + 6 * P->point_obs_begin[p] : c.wt;
+        float *wh = c.keep_w ? c.sWh + 6 * p : c.wh;
         const int vh = c.var_off[h];
-        kern::point_accumulate(n, L, c.r, c.Jr, c.Jh, c.Jt, vh, c.vt, nv, c.S, c.gs, c.gc, c.dc,
-                               &hpp, &bp, wh, wt);
+        kern::point_accumulate(n, L, c.r, c.Jr, c.Jh, c.Jt, vh, c.vt, nv, c.Hcc ? c.Hcc : c.S, c.gs, c.gc,
+                               c.dc, &hpp, &bp, wh, wt);
         // Active bound: rho at its lower clamp and the gradient pushes it further down
         // (bp > 0). The point is held fixed for this step: no elimination, d_rho = 0.
         const float lo = c.opt->min_inv_depth;
         const bool act = lo > 0.0f && real(rho[p]) <= real(lo * 1.0001f) && real(bp) > real(0.0f);
         c.active[p] = act ? 1 : 0;
-        if (!act) {
+        if (!act && !c.Hcc) {  // with reuse the elimination runs in reduce_damped
             const real hd = real(hpp) + mu * clampd(hpp);
             const real inv = real(1.0f) / hd;
             kern::schur_rank1(n, vh, c.vt, wh, wt, to_f(inv), bp, nv, c.S, c.gs);
             if (to_f(vabs(bp)) > c.max_abs_bp) c.max_abs_bp = to_f(vabs(bp));
         }
-        if (c.opt->store_w) {
+        if (c.keep_w) {
             c.sHpp[p] = hpp;
             c.sBp[p] = bp;
         }
+    }
+    if (c.Hcc) {
+        reduce_damped(c, mu_f);
+        return;
     }
     PhaseScope ps(VIO_PHASE_BA_SCHUR);
     for (int i = 0; i < nv; i++) {
@@ -254,7 +290,7 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
         float hpp, bp;
         const float *wh, *wt;
         int n;
-        if (c.opt->store_w) {
+        if (c.keep_w) {
             n = P->point_obs_begin[p + 1] - b;
             for (int i = 0; i < n; i++) c.vt[i] = c.var_off[P->obs_kf[b + i]];
             hpp = c.sHpp[p];
@@ -371,6 +407,7 @@ extern "C" void ba_default_options(BaOptions *o)
     o->store_w = 0;
     o->max_ops = 0;
     o->model_stop = 1;
+    o->reuse_linearization = 0;
 }
 
 extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const BaOptions *opt,
@@ -390,6 +427,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.np = P->num_points;
     c.nv = (P->num_kf - 1) * 6;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
+    c.keep_w = opt->store_w || opt->reuse_linearization;
     for (int k = 0, v = 0; k < c.nkf; k++) c.var_off[k] = (k == opt->fixed_kf) ? -1 : 6 * v++;
 
     int status = BA_MAX_ITERATIONS;
@@ -412,22 +450,25 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
         if (!(sse == sse) || sse > 3.0e38f) status = BA_ERR_NONFINITE;
         float radius = opt->initial_radius, decrease = 2.0f;
         bool need_build = true;
-        BaOpEstimate est = {0, 0};
+        BaOpEstimate est = {0, 0, 0};
         ba_estimate_ops(P, opt, &est);
         rep->est_ops = est.initial;
         while (status == BA_MAX_ITERATIONS && rep->iterations < opt->max_iterations) {
             const float mu = 1.0f / radius;
             // do not start a pass that could overrun the budget
-            if (opt->max_ops > 0 && rep->est_ops + est.iteration > opt->max_ops) {
+            const unsigned long pass = need_build ? est.iteration : est.reuse;
+            if (opt->max_ops > 0 && rep->est_ops + pass > opt->max_ops) {
                 status = BA_BUDGET;
                 break;
             }
-            rep->est_ops += est.iteration;
+            rep->est_ops += pass;
             if (need_build) {
                 build_reduced(c, &s->R[0][0], &s->t[0][0], s->inv_depth, mu);
                 rep->linearizations++;
+            } else {
+                reduce_damped(c, mu);  // rejected step: same linearization, new damping
             }
-            need_build = true;  // damping changes after every try
+            need_build = !opt->reuse_linearization;  // updated below after the step
             float gmax = c.max_abs_bp;
             for (int i = 0; i < c.nv; i++) {
                 const float ag = c.gc[i] < 0.0f ? -c.gc[i] : c.gc[i];
@@ -475,6 +516,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                 sse = sse_new;
                 if (dcost <= opt->function_tolerance * cost) status = BA_CONVERGED_FUNCTION;
                 rep->final_rejects = 0;
+                need_build = true;
             } else {
                 rep->final_rejects++;
                 radius /= decrease;
@@ -508,6 +550,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     //   solve      LDL^T factor + solve, nv = 6 (k - 1)
     //   backsub    (139|170) obs + 12 obs_tf + (16|17) np + 12 np_hf + 127 k - 126
     //   eval       (29|32) obs + 8 np + 63 k (k - 1)
+    //   (store_w / reuse: backsub 12 obs_tf + 10 np + 12 np_hf + 127 k - 126)
     // Once: one evaluation + gauge shift to/from the fixed keyframe (63 k each).
     // k = keyframes; obs_hf / obs_tf: observations whose host / target keyframe is free;
     // np_hf: points with a free host; blocks: sum over points of m(m+1)/2, m = free
@@ -535,6 +578,14 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     // phase sums; np_hf cancels (schur -12, backsub +12)
     out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks +
                      (hub ? 34 : 32) * np + 126 * k * k + 13 * k - 138 + ldlt;
+    // W kept (store_w or reuse_linearization): back-substitution reads W instead of
+    // recomputing it, i.e. 12 obs_tf + 10 np + 12 np_hf + 127 k - 126.
+    const bool keep_w = o->store_w || o->reuse_linearization;
+    if (keep_w) out->iteration -= (hub ? 170 : 139) * obs + (hub ? 7 : 6) * np;
+    // Pass after a rejected step (reuse): Schur rank-1 + damping + solve + back-substitution
+    // + evaluation; no linearization, no accumulation.
+    out->reuse = (hub ? 32 : 29) * obs + 72 * blocks + 20 * np + 63 * k * k + 76 * k - 138 + ldlt;
+    if (!o->reuse_linearization) out->reuse = out->iteration;
 }
 
 extern "C" float ba_sse(const BaProblem *P, const BaState *s)
