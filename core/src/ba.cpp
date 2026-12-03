@@ -974,6 +974,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                 status = BA_CONVERGED_FUNCTION;
         }
         rep->final_sse = sse;
+        rep->final_radius = radius;
         rep->final_imu_sse = imu_sse;
         rep->final_prior_sse = prior_sse;
         to_world(s, c.nkf, opt->fixed_kf, cf, tf, !fg);

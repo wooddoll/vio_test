@@ -169,6 +169,8 @@ typedef struct BaReport {
     float final_imu_sse;   /* IMU part of final_sse (whitened squared norm) */
     float final_prior_sse; /* prior part of final_sse */
     int final_rejects;     /* rejected steps after the last accepted one */
+    float final_radius;    /* LM trust radius at return (warm start of the next window's
+                              initial_radius) */
     unsigned long est_ops; /* model mul+add spent (initial evaluation + passes), upper bound */
     size_t arena_used_peak;/* bytes, from the arena high-water mark during the solve */
 } BaReport;
