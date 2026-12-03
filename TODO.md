@@ -81,7 +81,7 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [ ] (내 제안) 예측 불확실성에 맞춘 KLT 시작 레벨: 자이로/IMU 예측이 좋으면(예측 공분산이 작으면) 상위 피라미드를 건너뛰고 낮은 레벨에서 시작. 상위 레벨 패치 축소(7.1)와 함께 측정
 - [ ] KLT outlier 제거: Forward-Backward vs 자이로 보상 2-point RANSAC / pose-only 재투영 검정 (considerations 5)
 - [ ] IC-KLT(키프레임 기준 패치의 gradient와 H⁻¹ 1회 계산, 7.1)와 기존 forward-additive KLT 비교: 연산량, 드리프트
-- [ ] KLT 추적 안정성 ablation: 피라미드 스케일 배율(`2.0` vs `√2 ≈ 1.414` vs `1.2`, 다중 스케일 추적) vs `2.0` 피라미드 + IC-KLT 패치 Affine Warp(예측 포즈로 스케일·회전 보상). 트랙 생존율, 트랙 길이, 실패 횟수, 피라미드 생성/추적 연산량 및 이미지 접근량 비교 (considerations 5)
+- [ ] KLT 추적 안정성 ablation: 피라미드 스케일 배율(`2.0` vs `√2 ≈ 1.414`) vs `2.0` 피라미드 + IC-KLT 패치 Affine Warp(예측 포즈로 스케일·회전 보상). 트랙 생존율, 트랙 길이, 실패 횟수, 피라미드 생성/추적 연산량 및 이미지 접근량 비교 (considerations 5)
 - [ ] 키프레임 검출: 격자 버킷팅 + 최소 거리, FAST vs GFTT, 빈 셀 ROI만 검출(lazy detection), 진행 방향 경계 우선, 신규 코너 sub-pixel 정밀화, 멀티레벨 검출(level 저장 → KLT 종료 레벨, 분산, BA 가중치) (considerations 5, 7.1)
 - [ ] (내 제안) 트랙 품질 가중치: KLT 최종 잔차와 패치 최소 고유값으로 관측 σ를 조정해 BA/pose-only에 반영(추가 비용 거의 없음)
 - [ ] 놓친 랜드마크 재투영 구출(10~30개만 국소 KLT 1~2회, 7.1): 왕복·회전 복귀 구간 장기 트랙
