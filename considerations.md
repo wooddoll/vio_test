@@ -1,28 +1,32 @@
 # 개발 고려사항 (`considerations.md`)
 
-작성: 2026-12-03 (E4 착수 전 갱신)
+작성: 2026-12-03 (E3 4단계 완료 후 갱신)
 
 이 저장소는 추후 이식 전에 사용할 **알고리즘 베이스라인 검증**이 목적이다.
-E2~E3(1~2단계)에서 확인된 사항을 반영하고, **E3 잔여 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
+E2~E3(1~4단계)에서 확인된 사항을 반영하고, **E3 5~6단계 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
 
 ---
 
-## 1. E2 이후 남은 확인 항목 (E3 파이프라인에서 검증)
-- **연속 프레임 warm start + `max_ops` 조기 종료 + 초기 radius 이어받기:** E2는 VINS warm start 덤프 기준이었다. E3 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다. 또한 `MH_02 #72`처럼 초기 radius `1e4`가 커서 초반 step이 연속 거부되는 경우를 줄이기 위해 이전 윈도우의 마지막 radius를 이어받는 방식도 함께 검증한다.
-- **Huber 최종 채택 여부:** E2에서 클램프 감소(주요 597→531, 비정상 2850→2153)는 확인했으나 vision-only라 ATE 이득은 미측정. E3 궤적 기준으로 채택 여부를 확정한다.
+## 1. E2 이후 남은 확인 항목 (E3 5~6단계 어댑터에서 검증)
+- **연속 프레임 warm start + `max_ops` 조기 종료 + 초기 radius 이어받기:** E2는 VINS warm start 덤프 기준이었다. E3 5단계 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다. 또한 `MH_02 #72`처럼 초기 radius `1e4`가 커서 초반 step이 연속 거부되는 경우를 줄이기 위해 이전 윈도우의 마지막 radius를 이어받는 방식도 함께 검증한다.
+- **Huber 최종 채택 여부:** E2에서 클램프 감소(주요 597→531, 비정상 2850→2153)는 확인했으나 vision-only라 ATE 이득은 미측정. E3 5단계 실데이터 궤적 기준으로 채택 여부를 확정한다.
 - **`reuse_linearization` 기본값 및 `#69` 예외:** 거부 step 선형화 재사용(`reuse_linearization`)은 E2에서 구현·검증 완료(평균 −16~20%, 최악 −27~34%, arena `27 → 80 KB`). 기본값 활성화 여부는 E6(통합 메모리 예산)에서 결정한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
 
 ## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
-- **IMU preintegration & bias random walk:** 200 Hz 1 s 적분 자체는 float32/double 차가 작음을 확인(`0beab4c`: `dR 2.4e-7`, `dv 4.3e-6`, `dp 4e-7`). 반면 데이터시트급 작은 bias random walk(`gyr_w = 2e-6`)는 bias 정보($\sim 10^{12}$)가 preintegration 정보를 덮어 수렴을 깨므로, **윈도우 공유 bias(`nv 159 → 99`)** 또는 상대 bias 매개화를 실데이터에서 비교해 확정한다.
-- **Marginalization prior (고유값 절단 & 대칭성):** `H_marg`에서 작은 고유값을 잘라 `J_prior`/`e_prior`를 만들 때, float32에서 condition number가 커지면 null-space(yaw, 위치)에 가짜 정보가 새어 들어가거나 비양정이 될 수 있다. float32 기준의 고유값 절단 임계값과 대칭 강제 정책을 검증한다.
+- **IMU preintegration & bias random walk (해결):** 200 Hz 1 s 적분 자체는 float32/double 차가 작고(`dR 2.4e-7`, `dv 4.3e-6`, `dp 4e-7`), 데이터시트급 bias random walk(`gyr_w = 2e-6`)의 정보 폭발(`~1e12`)은 **윈도우 공유 bias(`imu_shared_bias`, `32570e2`)**로 해소했다. 실데이터의 온도 드리프트 대응 여부만 5단계에서 최종 확인한다.
+- **정보 형태 Marginalization prior의 $\kappa^2$ 정밀도 한계 (핵심 후속):** 4단계(`c77decb`)에서 대각 스케일링 Jacobi 고유값 정리는 비용만 45배(`18.6M` vs `0.43M`) 늘고 정확도 이득이 없어 기본 `raw`로 정리했다. 반면 정보 행렬 `H = J^T J`는 조건수가 제곱되어 가장 약한 방향(스케일/속도/ba, 정보 `~20`)이 `H` 원소(`~1e6`)의 float32 반올림 한계에 걸린다.
+  - **주의:** `ba_marginalize`의 Schur 계산만 double로 하더라도 `BaPrior.H`를 float32로 저장하면 BA 내부 `b + H dx`에서 동일한 반올림 손실이 남는다.
+  - 근본 비교 후보는 **(a) float32 Square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)와 **(b) `BaPrior`의 `(H, b)`만 double 유지**(dim 96 기준 ~74 KB)이다. 먼저 double 기준 구현으로 60 s 드리프트 중 float32 prior 몫을 분리한 뒤 선택한다.
+- **`ba_prior_bias_walk`의 `Q⁻¹` 스케일링 주의:** 현재 `A = H_bb + Q⁻¹`에서 데이터시트 `gyr_w = 2e-6, dt = 0.25 s`이면 `Q⁻¹ = 1e12`가 되어 `H_bb`가 float32 가수부 밖으로 밀린다. $M = Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 풀면 `Q⁻¹` 폭발 없이 임의의 작은 `acc_w`/`gyr_w`에서도 안정적이다.
 
-## 3. 원점 시프트와 Marginalization prior의 정합 (E3)
-- 평행이동 전용 `to_local`(회전·속도·중력 방향 유지)은 `0beab4c`에서 반영 완료.
-- 3단계 FEJ prior 도입 시 **prior의 pose 선형화점도 같은 평행이동 `c_f`로 함께 이동**시켜야 잔차·Jacobian이 일치하므로, prior 정합 단위 테스트를 반드시 추가한다.
+## 3. 원점 시프트 · Gauge · 윈도우 소거 정책 (E3)
+- **평행이동 원점 시프트 & prior 정합 (완료):** `to_local` 평행이동 전용화(`0beab4c`)와 pose 블록 Jacobian `[I 0; [R c_f]× I]` 기반 prior 정합·단위 테스트(`c77decb`) 완료.
+- **4-DoF Gauge 전환 검토:** 현재는 가장 오래된 KF의 pose 6-DoF를 고정해 roll/pitch까지 과구속된다. 중력 방향이 IMU로 관측되므로 **yaw + 위치(4-DoF)만 고정**하는 방식과 5단계 실데이터에서 비교한다.
+- **소거 KF의 host 점 처리 정책:** 4단계 합성 시뮬레이션에서 소거된 KF에 host된 점을 marginalize 후 버리는 방식(이중 계산 제거)이 VINS식 재기준화 대비 60 s 위치 RMSE를 절반으로 줄였다(`1.19 → 0.62 m`, 데이터시트 `0.67 → 0.37 m`). 실데이터는 트랙 길이가 길어 오래된 KF에 host된 점이 많으므로, 5단계 어댑터에서 두 정책을 다시 비교해 확정한다.
 
-## 4. 축소 시스템 크기 증가(60×60 → ~165×165)와 구조 활용 (E3)
-- 11 KF × 15상태(pose 6 + v 3 + bias 6) = **165차원**(고정 KF 제외 159)이 되면 dense `LDLᵀ` 연산이 VI BA의 ~55%를 차지하고 행렬 크기도 `101 KB`(reuse 시 `202 KB`)로 급증한다.
-- 윈도우 공유 bias(`nv = 99`, `S` 39 KB, `LDLᵀ` 약 1/4) 채택 여부와 함께, **v/bias 선소거 또는 block-tridiagonal 구조 활용**을 연산량(`opcount`)과 arena 메모리 기준으로 비교해 결정한다.
+## 4. 축소 시스템 구조와 남은 병목 (E3)
+- 3단계(`32570e2`)에서 **공유 bias(`nv = 99`) + v/bias 선소거 envelope `LDLᵀ`**를 적용해 solve 비용을 `1415k → 197k`(−86%), 반복당 총 연산을 `2539k → 1232k`(−51%), arena를 `117 → 54 KB`로 줄였다.
+- 이제 남은 1순위 병목은 **vision Schur 누적(`619k`, 전체의 50%)**이다. 6단계에서 BA 투입 점 수 상한(Spatial Capping)과 점당 관측 수 상한(Track Subsampling)의 정확도–연산 트레이드오프를 측정한다.
 
 ## 5. 매 frame 경로 + 키프레임 분리 (E4)
 - **왜곡 모델을 포함한 자이로 KLT 초기값:** 회전 homography `K·R·K⁻¹`은 정규화 평면 기준이다. 광각/어안 카메라(UZH-FPV KB4, EuRoC radtan)에서는 픽셀을 그대로 변환하면 가장자리 오차가 크므로, **`unproject → R 적용(깊이가 있으면 예측 pose 재투영) → project`(왜곡 포함)** 경로로 초기 위치를 예측해야 한다.

@@ -37,14 +37,15 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] v/bias 선소거(envelope LDLᵀ, `vi_dense = 0` 기본): solve 1415k → 370k(KF별) / 197k(공유). 반복당 총 2539k → 1232k
 - [x] VI 모드 연산 모델(`ba_estimate_ops`)과 `max_ops`: 96개 구성 중 92개 정확, 4개 상한(경계 점)
 - [x] preintegration 공분산 전파 블록 구조: 샘플당 3301 → 1725 mul+add, 결과 비트 동일
-- [ ] 단일 윈도우는 스케일/속도/ba가 약하게 관측됨(30 시드 평균 최대 위치 오차 0.13 m, 모두 cost < 참값 cost). 4단계 prior로 연속 윈도우에서 얼마나 줄어드는지 측정
+- [x] 단일 윈도우는 스케일/속도/ba가 약하게 관측됨(30 시드 평균 최대 위치 오차 0.13 m, 모두 cost < 참값 cost). 4단계 연속 윈도우 시뮬레이션으로 측정 완료(60 s 끝 `ba` 오차 0.156 → 0.018~0.019, 반복 16.3 → 3.9~4.2회)
 
 **4단계: marginalization** (`reports/E3.md`)
 - [x] 정보 형태 prior(`BaPrior`, world 선형화점 고정), `ba_marginalize`(가장 오래된 KF + host 점 Schur 소거), 공유 bias random walk(`ba_prior_bias_walk`), gauge 정합(평행이동 Jacobian) 단위 테스트, 연산 모델(112개 중 108 정확, 4 상한)
 - [x] 고유값 정리(대각 스케일링 + Jacobi)는 18.6M/회로 raw(0.43M)의 45배인데 정확도 차이 없음 → 기본 raw
 - [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
 - [ ] **윈도우 정책:** 소거된 KF에 host된 점을 marginalize 후 버림(이중 계산 없음, 60 s RMSE 절반) vs VINS식 재기준화. 실데이터(긴 트랙)에서 5단계에 비교. 소거하지 않고 재기준화하는 변형은 일부 시드에서 발산
-- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 구현으로 드리프트 몫을 분리하고, Schur만 double 또는 square-root(QR) 형태와 비교
+- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 구현으로 드리프트 몫을 분리하고, `BaPrior` `(H, b)`만 double 유지 vs square-root(QR, float32) 형태 비교(주의: Schur 계산만 double로 하고 `BaPrior.H`를 float32로 내리면 `b + H dx`의 $\kappa^2$ 반올림 손실이 남음)
+- [ ] `ba_prior_bias_walk` 수치 안정화: 현재 `H_bb + Q⁻¹`은 데이터시트 `gyr_w = 2e-6`에서 `Q⁻¹ ≈ 1e12`로 `H_bb`가 float32 가수부 밖으로 밀림 → $Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 변경 검토
 - [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
 - [ ] 두 번째 최신 KF 소거(VINS의 비키프레임 처리)는 E4에서 비키프레임을 윈도우에 넣지 않으므로 보류
 - [ ] 소거 시 저품질 점 제외(7.2), best-parallax host(7.2)는 윈도우 정책 비교와 함께
