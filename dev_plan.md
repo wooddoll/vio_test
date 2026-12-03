@@ -109,7 +109,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - KF 상태를 pose + 속도 + bias(15)로 확장한다. extrinsic과 td는 고정하는 옵션부터 시작한다.
   - marginalization:
     - 가장 오래된 KF 또는 두 번째 최신 KF를 소거하는 VINS식 정책을 따른다.
-    - prior는 정보 행렬 형태로 두고 FEJ를 적용한다.
+    - prior는 정보 행렬 형태로 두고 FEJ를 적용한다. (5단계 결과: float32에서는 square-root 형태 + gauge 투영으로 변경)
     - host가 빠지는 점은 역깊이를 다른 KF 기준으로 재기준화한다.
   - 축소 시스템의 IMU 결합(block-tridiagonal) 구조를 활용할 수 있는지 검토한다.
   - **통합 방법:** VINS-Fusion `optimization()`의 Ceres 호출을 core 백엔드 호출로 바꿀 수 있는 어댑터를 만든다. frontend, 초기화, loop가 같은 조건에서 백엔드만 바꿔 비교한다.
@@ -118,7 +118,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **남은 단계(세부는 `TODO.md` E3):**
   3. (완료, `reports/E3.md`) 윈도우 공유 bias(데이터시트 잡음에서도 float32 수렴, nv 159 → 99)와 v/bias 선소거 envelope LDLᵀ로 반복당 연산 2539k → 1232k, arena 117 → 54 KB. VI 모드 연산 모델과 `max_ops`. preintegration 샘플당 −48%.
   4. (완료, `reports/E3.md`) 정보 형태 prior + `ba_marginalize`, gauge 정합, 공유 bias random walk, 연산 모델. 연속 윈도우 합성 시뮬레이션에서 prior로 반복 16 → 4회. 소거된 KF의 host 점을 버리면(VINS식 재기준화의 이중 계산 제거) 60 s 위치 RMSE가 절반. 고유값 정리는 45배 비용에 이득 없음. float32 prior의 약한 방향 정밀도 한계는 오프라인 double 기준선으로 오차 비중을 분리한 뒤, core에서는 float32 square-root(QR) 형태를 검토한다(타깃 DSP에 fp64 벡터 유닛 없음).
-  5. VINS-Fusion 어댑터로 11개 시퀀스 평가(완료 기준), bias 표현 확정, warm start와 radius 이어받기.
+  5. (권장 구성 확정, `reports/E3.md`) VINS-Fusion 어댑터로 11개 시퀀스 평가. float32 정보 형태 prior는 실데이터에서 부정치가 되고, KF0 6-DoF 고정이 정확한 prior를 망쳤다. **square-root(QR) prior + 4-DoF gauge(기준 KF yaw/위치) + prior의 gauge 방향 투영**으로 혼돈 시퀀스 발산 1/20(VINS 3/20), 소거 1회 1.09M. VINS 자체가 실행마다 ±10%, V2 계열 1/5 발산하므로 완료 기준은 "발산률 ≤ VINS, ATE가 VINS 실행 분포 안"으로 판정한다(반복 통계). 공유 bias 유지. 남은 것: V2_02 정확도, warm start와 radius 이어받기.
   6. 같은 어댑터로 비용/품질 ablation: BA 점 공간 균등 상한과 점당 관측 상한, Powell dogleg(거부 step 재분해 없음), lazy relinearization, 오래된 KF 부분 동결, 역깊이 선최적화, 후반 redescending polish와 적응형 Huber.
 
 ### E4. 매 frame 경로 + 키프레임 분리
