@@ -114,7 +114,12 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 축소 시스템의 IMU 결합(block-tridiagonal) 구조를 활용할 수 있는지 검토한다.
   - **통합 방법:** VINS-Fusion `optimization()`의 Ceres 호출을 core 백엔드 호출로 바꿀 수 있는 어댑터를 만든다. frontend, 초기화, loop가 같은 조건에서 백엔드만 바꿔 비교한다.
 - **완료 기준:** 11개 시퀀스 ATE가 VINS-Fusion 대비 +10% 이내이고, 발산하는 시퀀스가 없다. 단계별 연산 수와 메모리를 보고한다.
-- **진행(1~2단계):** preintegration(`vio/imu.h`)과 IMU factor를 넣은 VI BA를 구현했고 합성 데이터 단위 테스트(`core/tests/test_imu.cpp`)를 통과했다. 고정 KF 기준 좌표 이동은 평행이동만 하도록 바꿨다. float32에서는 데이터시트 수준의 작은 bias random walk가 수치적으로 문제를 일으켜(정보 ~1e12), 윈도우 공유 bias 또는 상대 bias 매개화를 실데이터에서 비교해 정한다. 다음은 marginalization과 VINS-Fusion 어댑터.
+- **진행(1~2단계, `0beab4c`):** preintegration(`vio/imu.h`)과 IMU factor를 넣은 VI BA를 구현했고 합성 데이터 단위 테스트(`core/tests/test_imu.cpp`)를 통과했다. 고정 KF 기준 좌표 이동은 평행이동만 하도록 바꿨다.
+- **남은 단계(세부는 `TODO.md` E3):**
+  3. 축소 시스템 구조와 bias 표현: per-KF / 윈도우 공유 / 상대 bias를 float32 수렴과 연산으로 비교하고, v/bias를 띠 행렬로 먼저 소거한 뒤 pose 블록만 dense로 푸는 순서를 측정한다(solve가 VI BA 연산의 55%). VI 모드 연산 모델과 `max_ops`.
+  4. marginalization: VINS식 고유값 절단과 square-root(QR) prior를 float32 정밀도와 연산으로 비교, FEJ, prior 선형화점의 평행이동 정합 테스트, 소거 시 저품질 점 제외, best-parallax host 재기준화.
+  5. VINS-Fusion 어댑터로 11개 시퀀스 평가(완료 기준), bias 표현 확정, warm start와 radius 이어받기.
+  6. 같은 어댑터로 비용/품질 ablation: BA 점 공간 균등 상한과 점당 관측 상한, Powell dogleg(거부 step 재분해 없음), lazy relinearization, 오래된 KF 부분 동결, 역깊이 선최적화, 후반 redescending polish와 적응형 Huber.
 
 ### E4. 매 frame 경로 + 키프레임 분리
 

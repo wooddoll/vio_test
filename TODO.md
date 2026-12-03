@@ -22,27 +22,66 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] E1 vision-only 윈도우 BA(core) + Ceres 기준 해 + 연산 수 계측 (`reports/E1.md`)
 - [ ] indoor_forward_7 #69(VINS가 scale을 잃은 윈도우, 역깊이 하한에 붙은 점 56개): SSE 비율 1.0154에서 radius underflow. 하한에 붙은 점이 많을 때 LM 모델이 맞지 않는 원인 확인(active set 판정, float32 정밀도)
 - [x] (E2) 반복 상한 4/8/16/50, Huber(IRLS), 연산 비용 모델(정확, 상한) + 연산 예산 조기 종료, 예측 감소 종료(`model_stop`) (`reports/E2.md`). 권장: 예산 10 M mul+add, Huber 1.5 px
-- [ ] (E3) core 자신의 이전 해로 시작하는 warm start 측정(윈도우를 이어서 푸는 파이프라인 필요)
 - [x] (E2) 거부된 step에서 선형화 재사용(`reuse_linearization`, 평균 −16~20%, 최악 −27~34%, arena 80 KB). 기본값은 타겟 메모리 배치(E6)에서 결정
 - [x] (E3, considerations 3) 고정 KF 기준 좌표 이동(`to_local`)을 평행이동만 하도록 변경(회전 유지, IMU 중력 방향 보존). vision-only 주요 세트 결과 불변, not-clean 세트는 혼돈적으로 흔들림(none 최대 비율 21 → 35)
-- [ ] (E3) FEJ prior가 들어오면 prior 정합 단위 테스트 추가
-- [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)
-- [ ] (E2/E3) Schur 누적 비용 절감: 현재 solve 연산의 60%. 점마다 (관측 수 + 1)²/2개 6×6 블록 rank-1 갱신
+- [ ] (E2/E3) Schur 누적 비용 절감: 현재 solve 연산의 60%. 점마다 (관측 수 + 1)²/2개 6×6 블록 rank-1 갱신 → E3 6단계 점/관측 상한으로 다룸
 
 ## E3 core IMU + marginalization
 
 - [x] 1단계: IMU preintegration(`vio/imu.h`, Forster error-state + midpoint 회전, bias 1차 Jacobian, 9×9 공분산 whitening). 200 Hz 1 s에서 float−double 차 dR 2.4e-7, dv 4.3e-6, dp 4e-7. 샘플당 mul 1740 + add 1561
 - [x] 2단계: IMU factor를 넣은 VI BA(KF당 pose 6 + v/ba/bg 9, `BaProblem.imu`, `vision_weight`). 합성 11 KF 2.5 s: 잡음 없으면 정확히 복원, 1 px + IMU 잡음에서 10회 반복, 최종 cost가 참값 cost보다 낮음(pos 8 mm, rot 3 mrad, vel 3 cm/s). nv 159에서 반복당 약 2.5 M mul+add, solve(LDLᵀ)가 55%
-- [ ] float32에서 bias random walk가 데이터시트 값(gyr_w 2e-6)이면 bias 정보(~1e12)가 preintegration 정보를 덮어 잡음 없이도 수렴하지 않음(VINS 설정값 acc_w 1e-3, gyr_w 1e-4는 정상). 후보: 윈도우 공유 bias(nv 159 → 99, solve 비용 약 1/4) 또는 상대 bias 매개화. 실데이터(E3 어댑터)에서 결정
-- [ ] 3단계: marginalization(가장 오래된 KF / 두 번째 최신 KF), FEJ prior, float에서 고유값 절단, host 재기준화
+남은 단계는 아래 순서로 진행한다. 아이디어 번호는 `considerations.md` 절 번호. (내 제안)은 이번 계획 수립 때 추가한 항목.
+
+**3단계: 축소 시스템 구조와 bias 표현 (합성 데이터, 짧음)**
+- [ ] float32에서 bias random walk가 데이터시트 값(gyr_w 2e-6)이면 bias 정보(~1e12)가 preintegration 정보를 덮어 잡음 없이도 수렴하지 않음(VINS 설정값 acc_w 1e-3, gyr_w 1e-4는 정상). per-KF / 윈도우 공유 bias(nv 159 → 99) / 상대 bias 매개화를 데이터시트 잡음에서 수렴 여부와 연산으로 비교 (considerations 2, 4)
+- [ ] (내 제안) v/bias 선소거: 변수 순서를 [v/bias(KF 순, block-tridiagonal) → pose]로 두고 v/bias를 띠 행렬로 먼저 소거한 뒤 60×60 pose 블록만 dense `LDLᵀ`. 지금 solve가 VI BA 연산의 55%(반복당 1.4 M)인데, 추정 2~3배 절감. 공유 bias는 모든 KF에 연결되므로 맨 뒤에 둔다 (considerations 4)
 - [ ] VI 모드 연산 비용 모델(`ba_estimate_ops`)과 `max_ops` 지원(지금은 IMU와 함께 쓰면 거부)
-- [ ] 축소 시스템에서 v/bias 블록 구조 활용(block-tridiagonal 또는 v/bias 선소거) 검토
-- [ ] VINS-Fusion 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음)로 11개 시퀀스 비교
+- [ ] (내 제안) preintegration 공분산 전파에서 A의 블록 구조(단위 블록, 0 블록) 활용: 샘플당 `A·cov·Aᵀ` 1458 mul → 약 500. 재적분 시 공분산 재사용(7.2)과 함께 측정
+
+**4단계: marginalization**
+- [ ] 정책: 가장 오래된 KF / 두 번째 최신 KF 소거(VINS식), FEJ prior
+- [ ] (내 제안) prior 형태 비교: (a) VINS식 고유값 절단 정보 행렬 vs (b) square-root marginalization(QR로 `J_prior` 직접 유지, Demmel et al. 2021). (b)는 float32에서 정밀도가 유지되고 고유값 분해가 필요 없어 DSP에 유리하다고 보고됨 (considerations 2)
+- [ ] prior 선형화점도 평행이동 `c_f`로 함께 옮기고 prior 정합 단위 테스트 (considerations 3)
+- [ ] 소거 시 저품질 점(저시차, 고잔차, 역깊이 고분산)은 marginalization Schur에서 제외 (7.2)
+- [ ] host가 빠지는 점의 재기준화: 다음 KF 대신 시차가 크고 화각 중앙에 가까운 KF로 (7.2 host 자동 승격)
+
+**5단계: VINS-Fusion 어댑터와 실데이터 평가 (E3 완료 기준)**
+- [ ] VINS-Fusion `optimization()`을 core 호출로 바꾸는 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음). 11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음
+- [ ] 3단계의 bias 표현을 실데이터에서 확정
+- [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정
+- [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)
+- [ ] td는 처음엔 고정. 온라인 td 1차 근사(7.2)는 VINS의 td 추정과 같은 조건에서 비교
+
+**6단계: 실데이터 위 백엔드 비용/품질 ablation (5단계 어댑터로 한 번에)**
+- 연산 절감
+  - [ ] BA 투입 점 공간 균등 상한(격자 균등 + 장기 트랙/고시차 우선, 7.2)과 점당 관측 상한(시차 큰 대표 뷰 k개, 7.2). Schur 누적(vision solve의 60%)이 대상
+  - [ ] (내 제안) Powell dogleg: 거부 step에서 재분해 없이 trust region만 줄여 GN/Cauchy step을 다시 조합. 지금 LM은 거부마다 감쇠를 바꿔 `LDLᵀ`를 다시 함. `reuse_linearization`과 달리 arena 증가 없음
+  - [ ] (내 제안) lazy relinearization: 반복 후반에 host/관측 KF 변화가 임계값 이하인 점은 이전 Schur 기여를 재사용(점당 블록 캐시, 메모리는 E6 예산과 trade-off)
+  - [ ] 오래된 KF 부분 동결(7.2). IMU chain 때문에 v/bias는 남으므로 v/bias 선소거와 함께 측정
+  - [ ] joint BA 전 역깊이 1D 선최적화 2~3회(7.2): 반복 수 감소 확인
+- 품질
+  - [ ] 수렴 직전 1~2회 Cauchy/Tukey 또는 3σ 제거 후 polish(7.2), MAD 기반 적응형 Huber δ(7.2)
+  - [ ] 원거리 저시차 점 역깊이 고정(bearing-only, 7.2). 역깊이 매개화는 ρ→0을 이미 다루므로 이득은 하한 클램프 사례에 한정될 것으로 예상, indoor_forward_7 #69 조사와 묶음
+- 보류(조건부)
+  - [ ] 비가속 구간 중력 soft prior(7.2): 실데이터에서 roll/pitch 드리프트나 `ba_z`-중력 공선성이 확인될 때만. 지상 로봇 트랙 후보
+  - [ ] IMU bias 상한 클램프와 가속도 포화 감지(7.2): E4 실패 정책과 함께
 
 ## E4 frontend (dev_plan E4에 반영됨)
 
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
 - [ ] 추적 손실과 실패 정책: 재검출, IMU-only 유지 시간 상한, 실패 판정(잔차, bias, IMU-only 구간 길이), 재초기화. 실패 횟수와 IMU-only 구간 길이 보고
+- [ ] 자이로 KLT 초기값은 왜곡 포함 `unproject → R → project` 경로로(광각/어안, considerations 5). 반복적인 unproject는 저해상도 왜곡 LUT(7.1)로
+- [ ] (내 제안) 예측 불확실성에 맞춘 KLT 시작 레벨: 자이로/IMU 예측이 좋으면(예측 공분산이 작으면) 상위 피라미드를 건너뛰고 낮은 레벨에서 시작. 상위 레벨 패치 축소(7.1)와 함께 측정
+- [ ] KLT outlier 제거: Forward-Backward vs 자이로 보상 2-point RANSAC / pose-only 재투영 검정 (considerations 5)
+- [ ] IC-KLT(키프레임 기준 패치의 gradient와 H⁻¹ 1회 계산, 7.1)와 기존 forward-additive KLT 비교: 연산량, 드리프트
+- [ ] 키프레임 검출: 격자 버킷팅 + 최소 거리, FAST vs GFTT, 빈 셀 ROI만 검출(lazy detection), 진행 방향 경계 우선, 신규 코너 sub-pixel 정밀화, 멀티레벨 검출(level 저장 → KLT 종료 레벨, 분산, BA 가중치) (considerations 5, 7.1)
+- [ ] (내 제안) 트랙 품질 가중치: KLT 최종 잔차와 패치 최소 고유값으로 관측 σ를 조정해 BA/pose-only에 반영(추가 비용 거의 없음)
+- [ ] 놓친 랜드마크 재투영 구출(10~30개만 국소 KLT 1~2회, 7.1): 왕복·회전 복귀 구간 장기 트랙
+- [ ] 전처리 2단계: 지연 LUT vs 패치 정규화(zero-mean/ZNCC, `a·I+b`), 밝기 급변 시 LUT 리셋 규칙. 노출 시간 메타데이터 보정(7.1)은 EuRoC/UZH-FPV에 노출값이 없으므로 타겟 센서 단계로
+- [ ] depth filter vs KLT 트랙 다중 뷰 삼각측량, 순수 회전/정지/저시차 구간 seed 갱신 보류 (considerations 5)
+- [ ] pose-only GN: Huber + outlier 제거, IMU 예측 prior 가중치, "최신 BA 완료 KF 상태 + 이후 preintegration" 기준 인터페이스(비동기 BA 대비) (considerations 5)
+- [ ] 키프레임 정책과 정지 판정(ZUPT 연계), 초기화 트리거는 자이로 보상 잔여 광류(평행이동 시차) 기준(7.3), MH_04식 시작 직후 흔들림 대응
+- [ ] 동적 물체 사전 마스킹(자이로 보상 후 다수와 불일치하는 광류, 7.3)
 
 ## 추가 실험
 
@@ -84,6 +123,7 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
   - kidnapped 시나리오: 시퀀스 중간에 영상과 IMU를 몇 초 잘라 내고, 복귀까지 걸린 시간과 정확도를 잰다.
 - **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, pose graph). E0에서는 끄고 돌렸으므로 켠 조건을 추가한다. ORB-SLAM3(GPL)의 multi-map 재위치 추정도 참고 대상이다.
 - **dev_plan 연결:** dev_plan E7(재위치 추정과 루프 클로저)로 올림(2026-12-03). 아래 baseline 실행은 E7 착수 전에 해 둔다.
+- **추가 ablation 후보:** orientation histogram 사전 필터(considerations 6: RANSAC 반복 수, 성공률, 오검출률), 경량 전역 기술자로 1차 Top-K(저해상도 썸네일 SAD 또는 KF ORB 비트 다수결 32 B/KF, 7.3) vs BoW.
 
 ### 병행 트랙: 로컬 매핑 (3D Projective TSDF → 2D z-band ESDF)
 
@@ -108,6 +148,10 @@ VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분
   - [ ] 실내 지상 로봇 벤치마크 데이터셋 선정(예: OpenLORIS-Scene 등 wheel odom / RGB-D / IMU 포함 시퀀스)
   - [ ] E3 최적화기에 옵션 factor 확장점 반영: **ZUPT**(정지 시 $v=0$ soft prior + 키프레임/BA 중단), **평면 주행 soft prior**(z/roll/pitch 약한 공분산), **wheel odom preintegration factor**, **depth factor**
   - [ ] 단안+IMU 기본선 대비 옵션 factor 조합별 ATE·스케일 오차·연산량 변화 비교
+
+## 장기 (타겟 센서 확정 후)
+
+- [ ] rolling shutter 1차 보정(행 좌표 비례 포즈 보간, 7.3), 노출 시간 메타데이터 보정(7.1)
 
 ## 정리/결정 대기
 
