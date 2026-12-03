@@ -74,6 +74,30 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, pose graph). E0에서는 끄고 돌렸으므로 켠 조건을 추가한다. ORB-SLAM3(GPL)의 multi-map 재위치 추정도 참고 대상이다.
 - **dev_plan 연결:** dev_plan E7(재위치 추정과 루프 클로저)로 올림(2026-12-03). 아래 baseline 실행은 E7 착수 전에 해 둔다.
 
+### 병행 트랙: 로컬 매핑 (3D Projective TSDF → 2D z-band ESDF)
+
+VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분리되므로 E3~E7과 독립적으로 병행 프로토타이핑 가능.
+
+- **목표:** ROS2 Nav2(장애물 회피·경로 계획)에 직접 넘길 수 있는 저메모리·규칙적 메모리 접근 기반 로컬 TSDF/ESDF 알고리즘 검증.
+- **구성:**
+  - **1단계 (3D Voxel-centric Projective TSDF):** 고정 크기 voxel block(`8×8×8` 또는 `16×16×16`) 단위로 depth 프레임 투영 및 truncated SDF 가중 평균 누적.
+  - **2단계 (2D z-band 투영 + 2D ESDF):** 로봇 차체 높이 대역($z \in [z_{\min}, z_{\max}]$)을 2D occupancy 격자(예: `128×128`, 5 cm 해상도 = 6.4 m × 6.4 m)로 투영한 뒤 Separable 1D EDT(Felzenszwalb-Huttenlocher) 또는 2D Chamfer/Fast Sweeping으로 2D ESDF 산출.
+  - **3D ESDF 확장(필요 시):** 우선순위 큐 기반 Wavefront 대신 3D Chamfer/Fast Sweeping 또는 3-pass Separable 1D EDT 비교.
+- **할 일:**
+  - [ ] 공개 RGB-D 데이터셋(TUM RGB-D / ICL-NUIM 등, GT pose 사용)으로 Projective TSDF → 2D z-band ESDF 프로토타입 작성
+  - [ ] 2D EDT(정확) vs 2D Chamfer/Fast Sweeping(근사) 거리 오차·연산 수·작업 메모리 비교
+  - [ ] block 크기(`8³` vs `16³`) 및 truncation 거리/해상도별 메모리·정확도 트레이드오프 측정
+
+### 실내 지상 로봇 VIO 확장 (E3/E4 이후 옵션 트랙)
+
+일반 6-DoF 3D VIO 코어(E3~E7)를 유지하되, 실내 지상 로봇(등속 직진·정지·제자리 회전이 많은 환경)을 위한 선택적 factor와 보조 모듈을 붙인다. (자이로 기반 KLT는 E4, 재위치 추정은 E7에서 선행)
+
+- **배경:** 지상 주행은 가속도 여기가 부족해 단안+IMU 스케일이 표류하기 쉽고, 문턱·경사로·진동 때문에 3-DoF 하드 고정은 위험하다.
+- **할 일:**
+  - [ ] 실내 지상 로봇 벤치마크 데이터셋 선정(예: OpenLORIS-Scene 등 wheel odom / RGB-D / IMU 포함 시퀀스)
+  - [ ] E3 최적화기에 옵션 factor 확장점 반영: **ZUPT**(정지 시 $v=0$ soft prior + 키프레임/BA 중단), **평면 주행 soft prior**(z/roll/pitch 약한 공분산), **wheel odom preintegration factor**, **depth factor**
+  - [ ] 단안+IMU 기본선 대비 옵션 factor 조합별 ATE·스케일 오차·연산량 변화 비교
+
 ## 정리/결정 대기
 
 - [x] `docker/`, `scripts/`, `tools/` 커밋. `configs/`는 생성물(VINS 설정은 GPL 템플릿 파생)이라 제외
