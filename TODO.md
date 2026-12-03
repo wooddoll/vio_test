@@ -56,8 +56,10 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 어댑터: 로컬 GPL 브랜치 `vio-core-backend`(`VINS_CORE_*` 환경변수, `scripts/run_vins.sh`가 전달). 같은 상태에서 core cost = Ceres cost(808.25 vs 808.06). core 수정: prior-only VI 소거, 부분 구속 KF 소거 ridge 재시도
 - [ ] **11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음** — 1차(`reports/E3.md` 5단계): 8개는 VINS 수준(−67~+46%), MH_04/V1_03/V2_03에서 간헐 발산. solve 2.5 ms vs Ceres 15.7 ms
 - [x] float32 정보 형태 prior는 실데이터에서 부정치가 됨(raw는 MH_01 57 s 발산) → 고유값 정리(18.7M/회) 필수. LDLᵀ pivot 클램프(`clean = 2`, 0.97M)는 bias 정보를 잃어 기본값 불가
-- [ ] **다음 1:** 어댑터에서 소거만 double로 계산하는 오프라인 기준선 → 발산/ATE 중 prior 정밀도 몫 분리. 크면 float32 square-root(QR) prior(고유값 정리 비용도 제거)
-- [ ] 다음 2: Ceres VINS prior(J, r, x0) → `BaPrior` 변환(지금은 core 첫 윈도우가 prior 없이 시작)
+- 평가 방식(2026-12-03): 전체 11개 대신 경향별 대표 4개 빠른 셋(`scripts/run_core_set.sh quick`, MH_01 / V1_02 / MH_04 / V2_03, 약 4분). 전체는 꼭 필요할 때만
+- [x] double prior 기준선(`VINS_CORE_PRIOR=vins`: VINS double 소거 → 매 solve `BaPrior` 변환, 초기화 prior handoff 포함): MH_01 +15% → −2%, MH_04 발산/+10~21% → −24%. **prior 정밀도가 주원인** 확인. V1_02 +36%와 V2_03 발산은 그대로(다른 원인)
+- [ ] **다음 1: float32 square-root(QR) prior** (정보 형태 κ² 손실 제거, 고유값 정리 18.7M/회 제거). 빠른 셋에서 double prior 기준선과 비교
+- [ ] 다음 2: V1_02 격차/V2_03 발산 — 4-DoF gauge, preintegration 선형화 bias, 점 300 상한 확인
 - [ ] 다음 3: 4-DoF gauge, 공유 bias random walk 크기(VINS 환산 acc_w·√dt ≈ 7e-5로 매우 작음)
 - [ ] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정
