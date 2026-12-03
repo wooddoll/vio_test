@@ -44,16 +44,27 @@ E2~E3(1~2단계)에서 확인된 사항을 반영하고, **E3 잔여 ~ E7**에�
 
 ### 7.1 Frontend (E4 / E5)
 - **Inverse Compositional(IC) KLT:** 검출(키프레임) 시점에 기준 패치의 gradient와 $H^{-1}$를 한 번만 계산해 저장해 두고, 매 프레임 반복에서는 잔차와 내적만 수행한다. KLT 연산량 절감과 함께 키프레임 기준 추적으로 프레임 간 누적 드리프트를 줄인다(큰 회전/스케일 변화 시 패치 warp 또는 2D 회전 보정 검토).
+- **피라미드 레벨별 차등 KLT 패치 크기:** `pyr0`만 $7\times7$(또는 $9\times9$)을 쓰고 상위 레벨(`pyr2` 이상)은 $5\times5$ 패치로 줄여 탐색 범위는 유지하면서 상위 단계 연산과 메모리 접근을 절감한다.
+- **키프레임 신규 FAST 코너 Sub-pixel 정밀화:** 새로 검출된 정수 픽셀 FAST 코너에만 3×3 2차 포물면 피팅(또는 gradient sub-pixel 1~2회)을 적용해 host 관측 양자화 오차(±0.5 px)를 줄이고 초기 삼각측량 정밀도를 높인다.
+- **놓친 랜드마크 재투영 구출 (Local Map Re-tracking / Active Rescue):** KLT에서 놓친 3D 랜드마크를 바로 버리지 않고 예측 포즈로 재투영해 화면 안에 들어온 10~30개만 국소 IC-KLT 1~2회로 되살린다. 왕복·회전 복귀 구간에서 장기 트랙을 유지해 루프 클로저 없이도 드리프트를 줄인다.
 - **Zero-mean / ZNCC 패치 잔차:** 추적 패치 자체의 평균을 빼거나(또는 `a*I + b` 1차 보정) 정규화해 노출(AE) 변화 내성을 확보하고, 전역 LUT 패스를 생략할 수 있는지 E4 2단계에서 확인한다.
+- **카메라 노출 시간(Exposure Time) 메타데이터 선형 보정:** 드라이버에서 프레임별 노출 시간 $t_{\text{exp}}$·게인을 얻을 수 있으면 패치 비교 시 $I_2 \cdot (t_{\text{exp},1}/t_{\text{exp},2})$로 선형 보정해 AE 점프에 의한 KLT 끊김을 줄인다.
 - **Lazy Detection (빈 셀 ROI 검출):** 매 키프레임 전체 이미지 검출 대신, 추적 점이 충분한 격자 셀은 건너뛰고 비어 있는 셀 ROI에서만 FAST를 수행해 검출 비용과 이미지 접근량을 줄인다.
 - **움직임 방향 기반 경계 우선 보충:** 전진·회전 시 새 시야가 유입되는 방향의 빈 셀에 검출 우선순위를 두어 특징점 수명을 늘린다.
 - **카메라 왜곡 LUT (Undistort Grid):** 광각/어안(KB4 등)의 반복적 `unproject` 대신 저해상도 격자(예: `32×24` float2 ≈ 6 KB)에 정규화 좌표를 사전 계산해 bilinear 보간으로 대체한다.
 
 ### 7.2 Backend (E3 / E6)
 - **관측 수 상한 (Max Obs per Landmark / Track Subsampling):** `ba_schur` 비용이 점당 관측 수 $n$에 대해 $O(n^2)$이므로, 관측이 많은 점은 시차가 큰 대표 뷰 $k$개(예: 5~6개)만 BA에 넣어 정확도 손실 없이 Schur 비용과 tail 연산량을 줄인다.
+- **BA 투입 랜드마크 공간 균등 상한 (Spatial Capping):** 200개를 추적하더라도 BA에는 격자별 균등 분포 + 장기 트랙·고시차 우선으로 100~120개만 투입해 정확도 손실 없이 `ba_linearize`/`ba_schur` 비용을 ~40% 절감한다.
+- **오래된 KF 부분 동결 (Partial Pose Freeze):** 11-KF 윈도우 앞쪽의 변화량이 미미한 오래된 KF 3~4개를 고정(관측 제약은 유지, 변수에서만 제외)해 축소 시스템 차원 $n_v$와 `LDLᵀ`($O(n^3)$)·`ba_schur` 비용을 줄인다.
+- **Joint BA 직전 1D 역깊이 선최적화 (Depth-only Pre-polish):** 포즈를 고정한 채 점별 스칼라 1D GN을 2~3회 먼저 수행해 초기 역깊이 오차를 줄이고 Joint BA 수렴 반복 수를 1~2회 단축한다.
+- **Preintegration 재적분 시 9×9 공분산 재사용:** 바이어스 임계값 초과로 재적분할 때 상태(`dR, dv, dp`)와 bias Jacobian만 다시 적분하고 기존 `cov`/`Linv`를 재사용해 재적분 연산을 절반 이하로 줄인다.
+- **후반 1~2회 Redescending M-estimator(Cauchy/Tukey) 또는 Outlier 제거 후 Polish:** Huber loss의 잔여 outlier 편향을 없애기 위해 수렴 직전 마지막 1~2회만 Cauchy/Tukey 가중치로 전환하거나 $3\sigma$ 초과 관측 제거 후 1회 polish를 수행한다.
+- **원거리 점(저시차)의 Bearing-only(회전 전용) 활용:** 시차각 임계값(예: $< 1^\circ$) 미만인 원거리 점은 역깊이를 고정($\rho = 0$ 또는 소상수)해 회전 구속에만 활용해 하한 클램프·조건수 악화를 막고 yaw/pitch 안정성을 높인다.
 - **Marginalization 시 저품질 특징점 사전 드롭:** 키프레임 소거 시 저시차·고잔차·역깊이 고분산 점은 marginalization Schur에서 제외해 잘못 선형화된 점이 FEJ prior를 영구 오염시키는 것을 막는다.
 - **Host 자동 승격 (Best-Parallax Host):** 기존 host KF가 소거될 때 단순히 다음 KF로 넘기지 않고, 시차가 크고 화각 중앙에 가까운 KF를 새 host로 선택해 역깊이 Jacobian 조건수를 개선한다.
 - **적응형 Huber $\delta$ (MAD 기반):** 고정 $\delta$ 대신 직전 프레임/반복 잔차의 중앙값(MAD)에 비례해 $\delta$를 완만히 조정해 모션 블러·진동 구간의 과도한 감쇠를 방지한다.
+- **비가속 구간 중력 방향 Soft Prior:** 가속도 크기가 중력과 거의 같은 구간($\big|\|a\| - g\big| < \epsilon$)에서 약한 tilt prior를 걸어 저속·정지 시 roll/pitch 드리프트와 `ba_z`–중력 공선성을 억제한다.
 - **IMU 바이어스 이상치 클램프 & 가속도 포화 감지:** 강한 충격이나 저가 IMU 포화(clipping) 시 `ba`/`bg` 물리적 상한을 두고 포화 샘플 포함 IMU factor의 가중치를 낮춰 윈도우 발산을 막는다.
 - **온라인 시간 오프셋($t_d$) 1차 근사 보정:** 픽셀 속도 $\dot{u}$를 이용해 관측 잔차를 $u(t) + \dot{u}\cdot t_d$로 보정하는 저비용 $t_d$ 추정 옵션을 검토한다.
 
