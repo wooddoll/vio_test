@@ -114,6 +114,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 축소 시스템의 IMU 결합(block-tridiagonal) 구조를 활용할 수 있는지 검토한다.
   - **통합 방법:** VINS-Fusion `optimization()`의 Ceres 호출을 core 백엔드 호출로 바꿀 수 있는 어댑터를 만든다. frontend, 초기화, loop가 같은 조건에서 백엔드만 바꿔 비교한다.
 - **완료 기준:** 11개 시퀀스 ATE가 VINS-Fusion 대비 +10% 이내이고, 발산하는 시퀀스가 없다. 단계별 연산 수와 메모리를 보고한다.
+- **진행(1~2단계):** preintegration(`vio/imu.h`)과 IMU factor를 넣은 VI BA를 구현했고 합성 데이터 단위 테스트(`core/tests/test_imu.cpp`)를 통과했다. 고정 KF 기준 좌표 이동은 평행이동만 하도록 바꿨다. float32에서는 데이터시트 수준의 작은 bias random walk가 수치적으로 문제를 일으켜(정보 ~1e12), 윈도우 공유 bias 또는 상대 bias 매개화를 실데이터에서 비교해 정한다. 다음은 marginalization과 VINS-Fusion 어댑터.
 
 ### E4. 매 frame 경로 + 키프레임 분리
 

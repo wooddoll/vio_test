@@ -7,7 +7,8 @@
  * Residual of a target observation (u, v) of point p in keyframe t != h:
  *   X' = R_th (b_p - rho_p t_h) + rho_p t_t,   R_th = R_t R_h^T
  *   r  = (X'_x / X'_z - u,  X'_y / X'_z - v)        (normalized image plane)
- * Cost: sum over observations of rho(|r|^2), rho = identity or Huber (IRLS).
+ * Cost: sum over observations of w^2 rho(|r|^2), rho = identity or Huber (IRLS),
+ * w = vision_weight; plus whitened IMU residuals in visual-inertial mode (vio/imu.h).
  * X' is rho_p times the point in camera t, so the projection is unchanged and the
  * residual is linear in rho_p before the division.
  * Pose update (left, decoupled): R <- Exp(w) R,  t <- t + v.  One keyframe is fixed;
@@ -21,6 +22,7 @@
 
 #include "vio/arena.h"
 #include "vio/config.h"
+#include "vio/imu.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,12 +40,25 @@ typedef struct BaProblem {
     const uint8_t *obs_kf;      /* [num_obs] target keyframe (!= host) */
     const float *obs_u;         /* [num_obs] normalized x */
     const float *obs_v;         /* [num_obs] normalized y */
+    /* Visual-inertial mode (E3) when num_imu > 0: every keyframe also has a world
+     * velocity and biases (BaState v, ba, bg), and IMU factors connect keyframe pairs.
+     * Zero-initialize the struct (memset) so vision-only callers get num_imu = 0. */
+    int num_imu;
+    const ImuFactor *imu;       /* [num_imu], preintegrations finalized */
+    float gravity[3];           /* accelerometer reading at rest, world frame (vio/imu.h) */
+    float R_bc[9], p_bc[3];     /* extrinsic, camera to body */
+    float vision_weight;        /* sqrt information of vision residuals on the normalized
+                                   plane (e.g. 460 / 1.5); 0 or 1 = unweighted. Needed with
+                                   IMU factors, whose residuals are whitened */
 } BaProblem;
 
 typedef struct BaState {
     float R[VIO_MAX_KF][9]; /* world->camera */
     float t[VIO_MAX_KF][3];
     float *inv_depth;       /* [num_points], caller owned */
+    float v[VIO_MAX_KF][3];  /* visual-inertial mode: body velocity in world */
+    float ba[VIO_MAX_KF][3]; /* accelerometer bias */
+    float bg[VIO_MAX_KF][3]; /* gyroscope bias */
 } BaState;
 
 typedef struct BaOptions {
@@ -68,7 +83,8 @@ typedef struct BaOptions {
     int reuse_linearization;   /* 1: keep the undamped blocks (W, H_pp, b_p, H_cc) of a pass;
                                   after a rejected step only the Schur elimination with the
                                   new damping is redone (arena + W + nv^2 floats) */
-    unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
+    unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops; vision-only
+                                  mode only for now); an LM
                                   iteration is not started if it could exceed it. 0 = off */
 } BaOptions;
 
@@ -93,7 +109,8 @@ typedef struct BaReport {
     int clamped;           /* inverse depths raised to min_inv_depth (initial + accepted steps) */
     int linearizations;    /* passes over all observations building the reduced system */
     float initial_sse;     /* cost: sum of rho(|r|^2) (= SSE without loss) */
-    float final_sse;
+    float final_sse;       /* includes the IMU part in visual-inertial mode */
+    float final_imu_sse;   /* IMU part of final_sse (whitened squared norm) */
     int final_rejects;     /* rejected steps after the last accepted one */
     unsigned long est_ops; /* model mul+add spent (initial evaluation + passes), upper bound */
     size_t arena_used_peak;/* bytes, from the arena high-water mark during the solve */

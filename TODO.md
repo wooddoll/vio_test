@@ -24,9 +24,20 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] (E2) 반복 상한 4/8/16/50, Huber(IRLS), 연산 비용 모델(정확, 상한) + 연산 예산 조기 종료, 예측 감소 종료(`model_stop`) (`reports/E2.md`). 권장: 예산 10 M mul+add, Huber 1.5 px
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start 측정(윈도우를 이어서 푸는 파이프라인 필요)
 - [x] (E2) 거부된 step에서 선형화 재사용(`reuse_linearization`, 평균 −16~20%, 최악 −27~34%, arena 80 KB). 기본값은 타겟 메모리 배치(E6)에서 결정
-- [ ] (E3, considerations 3) 고정 KF 기준 좌표 이동(`to_local`)이 지금은 회전까지 바꾼다. IMU 중력 방향과 FEJ prior가 들어오면 평행이동만 하는 방식으로 바꾸고, prior 정합 단위 테스트 추가
+- [x] (E3, considerations 3) 고정 KF 기준 좌표 이동(`to_local`)을 평행이동만 하도록 변경(회전 유지, IMU 중력 방향 보존). vision-only 주요 세트 결과 불변, not-clean 세트는 혼돈적으로 흔들림(none 최대 비율 21 → 35)
+- [ ] (E3) FEJ prior가 들어오면 prior 정합 단위 테스트 추가
 - [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)
 - [ ] (E2/E3) Schur 누적 비용 절감: 현재 solve 연산의 60%. 점마다 (관측 수 + 1)²/2개 6×6 블록 rank-1 갱신
+
+## E3 core IMU + marginalization
+
+- [x] 1단계: IMU preintegration(`vio/imu.h`, Forster error-state + midpoint 회전, bias 1차 Jacobian, 9×9 공분산 whitening). 200 Hz 1 s에서 float−double 차 dR 2.4e-7, dv 4.3e-6, dp 4e-7. 샘플당 mul 1740 + add 1561
+- [x] 2단계: IMU factor를 넣은 VI BA(KF당 pose 6 + v/ba/bg 9, `BaProblem.imu`, `vision_weight`). 합성 11 KF 2.5 s: 잡음 없으면 정확히 복원, 1 px + IMU 잡음에서 10회 반복, 최종 cost가 참값 cost보다 낮음(pos 8 mm, rot 3 mrad, vel 3 cm/s). nv 159에서 반복당 약 2.5 M mul+add, solve(LDLᵀ)가 55%
+- [ ] float32에서 bias random walk가 데이터시트 값(gyr_w 2e-6)이면 bias 정보(~1e12)가 preintegration 정보를 덮어 잡음 없이도 수렴하지 않음(VINS 설정값 acc_w 1e-3, gyr_w 1e-4는 정상). 후보: 윈도우 공유 bias(nv 159 → 99, solve 비용 약 1/4) 또는 상대 bias 매개화. 실데이터(E3 어댑터)에서 결정
+- [ ] 3단계: marginalization(가장 오래된 KF / 두 번째 최신 KF), FEJ prior, float에서 고유값 절단, host 재기준화
+- [ ] VI 모드 연산 비용 모델(`ba_estimate_ops`)과 `max_ops` 지원(지금은 IMU와 함께 쓰면 거부)
+- [ ] 축소 시스템에서 v/bias 블록 구조 활용(block-tridiagonal 또는 v/bias 선소거) 검토
+- [ ] VINS-Fusion 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음)로 11개 시퀀스 비교
 
 ## E4 frontend (dev_plan E4에 반영됨)
 

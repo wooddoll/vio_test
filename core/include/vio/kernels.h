@@ -112,6 +112,22 @@ inline void obs_huber_weight(int n, int L, float delta_f, float *r, float *Jr, f
     }
 }
 
+/* Constant weight (sqrt information) on residuals and Jacobians: r, J <- w r, w J. */
+inline void obs_scale(int n, int L, float w_f, float *r, float *Jr, float *Jh, float *Jt)
+{
+    const real w = w_f;
+    for (int i = 0; i < n; i++) {
+        r[i] = to_f(real(r[i]) * w);
+        r[L + i] = to_f(real(r[L + i]) * w);
+        Jr[i] = to_f(real(Jr[i]) * w);
+        Jr[L + i] = to_f(real(Jr[L + i]) * w);
+        for (int k = 0; k < 12; k++) {
+            Jh[k * L + i] = to_f(real(Jh[k * L + i]) * w);
+            Jt[k * L + i] = to_f(real(Jt[k * L + i]) * w);
+        }
+    }
+}
+
 /* Residuals only (cost evaluation). Same inputs as obs_linearize; returns the sum of
  * rho(|r|^2) (plain squared norm if delta <= 0, Huber otherwise) and writes z[L]. */
 inline real obs_residual(int n, int L, const float *Rth, const float *tt, const float *u,

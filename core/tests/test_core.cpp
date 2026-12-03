@@ -204,6 +204,7 @@ static Synth make_synth(int nkf, int np, unsigned seed, double noise)
 static BaProblem problem_of(const Synth &s)
 {
     BaProblem P;
+    std::memset(&P, 0, sizeof(P));
     P.num_kf = s.nkf;
     P.num_points = s.np;
     P.num_obs = (int)s.okf.size();

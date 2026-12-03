@@ -1,4 +1,5 @@
-// Vision-only window BA: Levenberg-Marquardt with point Schur elimination (dev_plan E1).
+// Window BA: Levenberg-Marquardt with point Schur elimination (dev_plan E1), optionally
+// with IMU factors and velocity / bias states per keyframe (E3, visual-inertial mode).
 //
 // Per LM try, one pass over the points builds the reduced pose system directly:
 // for each point, its observations' Jacobians are computed into a small SoA scratch,
@@ -12,6 +13,7 @@
 #include <string.h>
 
 #include "vio/ba.h"
+#include "vio/imu_impl.h"
 #include "vio/kernels.h"
 #include "vio/opcount.h"
 #include "vio/real.h"
@@ -29,7 +31,13 @@ struct Ctx {
     const BaProblem *P;
     const BaOptions *opt;
     int nkf, np, nv, L;
-    int var_off[VIO_MAX_KF];  // 6 * variable index, -1 for the fixed keyframe
+    // Reduced-system layout: per keyframe its pose (6, absent for the fixed keyframe),
+    // then in visual-inertial mode velocity + biases (9).
+    int pose_off[VIO_MAX_KF];  // -1 for the fixed keyframe
+    int vb_off[VIO_MAX_KF];    // -1 in vision-only mode
+    bool vi;                   // visual-inertial mode
+    float vw;                  // vision weight, 1 = unweighted (no scaling ops)
+    float *candV, *candBa, *candBg;  // [nkf * 3] candidate velocity / biases
     // relative poses [h * MAX_KF + t]: R_th (9), t_th (3)
     float *pairR, *pairT;
     // reduced system
@@ -64,6 +72,13 @@ bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
         for (int k = b; k < e; k++)
             if (P->obs_kf[k] >= P->num_kf || P->obs_kf[k] == P->point_host[p]) return false;
     }
+    if (P->num_imu < 0 || (P->num_imu > 0 && !P->imu)) return false;
+    if (P->num_imu > 0 && o->max_ops > 0) return false;  // cost model is vision-only for now
+    for (int f = 0; f < P->num_imu; f++) {
+        const ImuFactor &F = P->imu[f];
+        if (F.kf_i < 0 || F.kf_i >= P->num_kf || F.kf_j < 0 || F.kf_j >= P->num_kf || F.kf_i == F.kf_j) return false;
+        if (!F.pre.finalized || !(F.pre.dt > 0.0f)) return false;
+    }
     return true;
 }
 
@@ -97,9 +112,13 @@ bool alloc(Ctx &c, VioArena *a)
     c.candT = arena_array<float>(a, c.nkf * 3);
     c.candRho = arena_array<float>(a, np);
     c.active = arena_array<uint8_t>(a, np);
+    c.candV = arena_array<float>(a, c.nkf * 3);
+    c.candBa = arena_array<float>(a, c.nkf * 3);
+    c.candBg = arena_array<float>(a, c.nkf * 3);
     bool ok = c.pairR && c.pairT && c.S && c.gs && c.gc && c.dc && c.delta && c.ldl_d &&
               c.ldl_inv && c.ldl_tmp && c.Rth && c.tth && c.tt && c.u && c.v && c.r && c.Jr &&
-              c.Jh && c.Jt && c.z && c.wt && c.vt && c.candR && c.candT && c.candRho && c.active;
+              c.Jh && c.Jt && c.z && c.wt && c.vt && c.candR && c.candT && c.candRho && c.active &&
+              c.candV && c.candBa && c.candBg;
     c.sHpp = c.sBp = c.sWh = c.sWt = c.Hcc = nullptr;
     if (ok && c.opt->reuse_linearization) {
         c.Hcc = arena_array<float>(a, nv * nv);
@@ -166,7 +185,7 @@ int gather(Ctx &c, int p, const float *T)
         }
         c.u[i] = P->obs_u[b + i];
         c.v[i] = P->obs_v[b + i];
-        c.vt[i] = c.var_off[t];
+        c.vt[i] = c.pose_off[t];
     }
     return n;
 }
@@ -185,10 +204,10 @@ void reduce_damped(Ctx &c, float mu_f)
     for (int p = 0; p < c.np; p++) {
         if (c.active[p]) continue;
         const int b = P->point_obs_begin[p], n = P->point_obs_begin[p + 1] - b;
-        for (int i = 0; i < n; i++) c.vt[i] = c.var_off[P->obs_kf[b + i]];
+        for (int i = 0; i < n; i++) c.vt[i] = c.pose_off[P->obs_kf[b + i]];
         const real hd = real(c.sHpp[p]) + mu * clampd(c.sHpp[p]);
         const real inv = real(1.0f) / hd;
-        kern::schur_rank1(n, c.var_off[P->point_host[p]], c.vt, c.sWh + 6 * p, c.sWt + 6 * b, to_f(inv),
+        kern::schur_rank1(n, c.pose_off[P->point_host[p]], c.vt, c.sWh + 6 * p, c.sWt + 6 * b, to_f(inv),
                           c.sBp[p], nv, c.S, c.gs);
     }
     for (int i = 0; i < nv; i++) {
@@ -197,9 +216,70 @@ void reduce_damped(Ctx &c, float mu_f)
     }
 }
 
-// One pass: reduced system S, gs (Schur rhs), gc, dc with damping mu.
-void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, float mu_f)
+// IMU factors: whitened residual r (15) and Jacobian J (15 x 30) per factor; J^T J goes
+// into the upper triangle of H (S, or Hcc with reuse), J^T r into gs and gc, diag(J^T J)
+// into dc. Columns map to [pose_i, vb_i, pose_j, vb_j]; the fixed pose has none.
+void imu_accumulate(Ctx &c, float *H, const float *R, const float *T, const float *V, const float *BA,
+                    const float *BG)
 {
+    PhaseScope ps(VIO_PHASE_BA_IMU);
+    const BaProblem *P = c.P;
+    const int nv = c.nv;
+    for (int f = 0; f < P->num_imu; f++) {
+        const ImuFactor &F = P->imu[f];
+        const int ki = F.kf_i, kj = F.kf_j;
+        const imu::KfState<float> si = {R + 9 * ki, T + 3 * ki, V + 3 * ki, BA + 3 * ki, BG + 3 * ki};
+        const imu::KfState<float> sj = {R + 9 * kj, T + 3 * kj, V + 3 * kj, BA + 3 * kj, BG + 3 * kj};
+        real r[15], J[15 * 30];
+        imu::factor_eval<real>(F.pre, si, sj, P->R_bc, P->p_bc, P->gravity, r, J);
+        int g[30];
+        for (int a = 0; a < 30; a++) {
+            const int k = a < 15 ? ki : kj, l = a % 15;
+            const int base = l < 6 ? c.pose_off[k] : c.vb_off[k];
+            g[a] = base < 0 ? -1 : base + (l < 6 ? l : l - 6);
+        }
+        for (int a = 0; a < 30; a++) {
+            const int ga = g[a];
+            if (ga < 0) continue;
+            real gr = 0.0f;
+            for (int i = 0; i < 15; i++) gr += J[30 * i + a] * r[i];
+            c.gs[ga] = to_f(real(c.gs[ga]) + gr);
+            c.gc[ga] = to_f(real(c.gc[ga]) + gr);
+            for (int b = a; b < 30; b++) {
+                const int gb = g[b];
+                if (gb < 0) continue;
+                real hab = 0.0f;
+                for (int i = 0; i < 15; i++) hab += J[30 * i + a] * J[30 * i + b];
+                const int idx = ga < gb ? ga * nv + gb : gb * nv + ga;
+                H[idx] = to_f(real(H[idx]) + hab);
+                if (a == b) c.dc[ga] = to_f(real(c.dc[ga]) + hab);
+            }
+        }
+    }
+}
+
+// Whitened IMU cost sum |r|^2 at the given state.
+real imu_cost(Ctx &c, const float *R, const float *T, const float *V, const float *BA, const float *BG)
+{
+    PhaseScope ps(VIO_PHASE_BA_IMU);
+    const BaProblem *P = c.P;
+    real sum = 0.0f;
+    for (int f = 0; f < P->num_imu; f++) {
+        const ImuFactor &F = P->imu[f];
+        const int ki = F.kf_i, kj = F.kf_j;
+        const imu::KfState<float> si = {R + 9 * ki, T + 3 * ki, V + 3 * ki, BA + 3 * ki, BG + 3 * ki};
+        const imu::KfState<float> sj = {R + 9 * kj, T + 3 * kj, V + 3 * kj, BA + 3 * kj, BG + 3 * kj};
+        real r[15];
+        imu::factor_eval<real>(F.pre, si, sj, P->R_bc, P->p_bc, P->gravity, r, static_cast<real *>(nullptr));
+        for (int i = 0; i < 15; i++) sum += r[i] * r[i];
+    }
+    return sum;
+}
+
+// One pass: reduced system S, gs (Schur rhs), gc, dc with damping mu.
+void build_reduced(Ctx &c, const BaState *s, float mu_f)
+{
+    const float *R = &s->R[0][0], *T = &s->t[0][0], *rho = s->inv_depth;
     const BaProblem *P = c.P;
     const int nv = c.nv, L = c.L;
     const real mu = mu_f;
@@ -221,12 +301,13 @@ void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, flo
             kern::obs_linearize(n, L, c.Rth, c.tth, c.tt, c.u, c.v, P->point_x[p], P->point_y[p],
                                 rho[p], T + 3 * h, c.r, c.Jr, c.Jh, c.Jt, c.z);
             if (c.opt->huber_delta > 0.0f) kern::obs_huber_weight(n, L, c.opt->huber_delta, c.r, c.Jr, c.Jh, c.Jt);
+            if (c.vw != 1.0f) kern::obs_scale(n, L, c.vw, c.r, c.Jr, c.Jh, c.Jt);
         }
         PhaseScope ps(VIO_PHASE_BA_SCHUR);
         float hpp, bp;
         float *wt = c.keep_w ? c.sWt + 6 * P->point_obs_begin[p] : c.wt;
         float *wh = c.keep_w ? c.sWh + 6 * p : c.wh;
-        const int vh = c.var_off[h];
+        const int vh = c.pose_off[h];
         kern::point_accumulate(n, L, c.r, c.Jr, c.Jh, c.Jt, vh, c.vt, nv, c.Hcc ? c.Hcc : c.S, c.gs, c.gc,
                                c.dc, &hpp, &bp, wh, wt);
         // Active bound: rho at its lower clamp and the gradient pushes it further down
@@ -245,6 +326,7 @@ void build_reduced(Ctx &c, const float *R, const float *T, const float *rho, flo
             c.sBp[p] = bp;
         }
     }
+    if (c.vi) imu_accumulate(c, c.Hcc ? c.Hcc : c.S, R, T, &s->v[0][0], &s->ba[0][0], &s->bg[0][0]);
     if (c.Hcc) {
         reduce_damped(c, mu_f);
         return;
@@ -292,7 +374,7 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
         int n;
         if (c.keep_w) {
             n = P->point_obs_begin[p + 1] - b;
-            for (int i = 0; i < n; i++) c.vt[i] = c.var_off[P->obs_kf[b + i]];
+            for (int i = 0; i < n; i++) c.vt[i] = c.pose_off[P->obs_kf[b + i]];
             hpp = c.sHpp[p];
             bp = c.sBp[p];
             wh = c.sWh + 6 * p;
@@ -302,13 +384,14 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
             kern::obs_linearize(n, L, c.Rth, c.tth, c.tt, c.u, c.v, P->point_x[p], P->point_y[p],
                                 s->inv_depth[p], &s->t[h][0], c.r, c.Jr, c.Jh, c.Jt, c.z);
             if (c.opt->huber_delta > 0.0f) kern::obs_huber_weight(n, L, c.opt->huber_delta, c.r, c.Jr, c.Jh, c.Jt);
+            if (c.vw != 1.0f) kern::obs_scale(n, L, c.vw, c.r, c.Jr, c.Jh, c.Jt);
             kern::point_coupling(n, L, c.r, c.Jr, c.Jh, c.Jt, &hpp, &bp, c.wh, c.wt);
             wh = c.wh;
             wt = c.wt;
         }
         const real dp = clampd(hpp);
         const real inv = real(1.0f) / (real(hpp) + mu * dp);
-        const real drho = kern::point_backsub(n, c.var_off[h], c.vt, wh, wt, to_f(inv), bp, c.delta);
+        const real drho = kern::point_backsub(n, c.pose_off[h], c.vt, wh, wt, to_f(inv), bp, c.delta);
         model += mu * dp * drho * drho - real(bp) * drho;
         real rn = real(s->inv_depth[p]) + drho;
         if (c.opt->min_inv_depth > 0.0f) {
@@ -320,7 +403,7 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
     }
     for (int k = 0; k < c.nkf; k++) {
         memcpy(c.candR + 9 * k, s->R[k], sizeof(float) * 9);
-        const int vo = c.var_off[k];
+        const int vo = c.pose_off[k];
         if (vo < 0) {
             memcpy(c.candT + 3 * k, s->t[k], sizeof(float) * 3);
             continue;
@@ -328,11 +411,21 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
         kern::rotate_left(c.delta + vo, c.candR + 9 * k);
         for (int i = 0; i < 3; i++) c.candT[3 * k + i] = to_f(real(s->t[k][i]) + c.delta[vo + 3 + i]);
     }
+    if (c.vi)
+        for (int k = 0; k < c.nkf; k++) {
+            const int o = c.vb_off[k];
+            for (int i = 0; i < 3; i++) {
+                c.candV[3 * k + i] = to_f(real(s->v[k][i]) + c.delta[o + i]);
+                c.candBa[3 * k + i] = to_f(real(s->ba[k][i]) + c.delta[o + 3 + i]);
+                c.candBg[3 * k + i] = to_f(real(s->bg[k][i]) + c.delta[o + 6 + i]);
+            }
+        }
     return to_f(real(0.5f) * model);
 }
 
 // SSE at (R, T, rho). *behind = observations with X'_z <= 0 plus points with rho <= 0.
-float evaluate(Ctx &c, const float *R, const float *T, const float *rho, int *behind)
+float evaluate(Ctx &c, const float *R, const float *T, const float *rho, const float *V, const float *BA,
+               const float *BG, int *behind, float *imu_part = nullptr)
 {
     PhaseScope ps(VIO_PHASE_BA_EVAL);
     const BaProblem *P = c.P;
@@ -348,48 +441,42 @@ float evaluate(Ctx &c, const float *R, const float *T, const float *rho, int *be
         for (int i = 0; i < n; i++) bad += (c.z[i] > 0.0f) ? 0 : 1;
     }
     *behind = bad;
+    if (c.vw != 1.0f) sse = sse * real(c.vw * c.vw);
+    if (c.vi) {
+        const real ic = imu_cost(c, R, T, V, BA, BG);
+        if (imu_part) *imu_part = to_f(ic);
+        sse += ic;
+    }
     return to_f(sse);
 }
 
-// Move the world frame to the fixed keyframe (R_f, t_f): T_k <- T_k T_f^-1, i.e.
-// R_k <- R_k R_f^T, t_k <- t_k - R_k' t_f. Keeps float32 coordinates small when the
-// window is far from the origin. Inverse depths are host-relative and unchanged.
-void to_local(BaState *s, int nkf, int f, const float *Rf, const float *tf)
+// Move the world origin to the fixed keyframe's camera center c_f = -R_f^T t_f
+// (translation only: rotations, velocities and gravity are unchanged):
+// t_k <- t_k + R_k c_f. Keeps float32 coordinates small when the window is far from
+// the origin. Inverse depths are host-relative and unchanged.
+void gauge_center(const float *Rf, const float *tf, float *cf)
+{
+    for (int i = 0; i < 3; i++) cf[i] = to_f(-(real(Rf[i]) * tf[0] + real(Rf[3 + i]) * tf[1] + real(Rf[6 + i]) * tf[2]));
+}
+void to_local(BaState *s, int nkf, int f, const float *cf)
 {
     PhaseScope ps(VIO_PHASE_BA_LINEARIZE);
-    for (int k = 0; k < nkf; k++) {
-        float Rn[9];
+    for (int k = 0; k < nkf; k++)
         for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++)
-                Rn[3 * i + j] = to_f(real(s->R[k][3 * i]) * Rf[3 * j] + real(s->R[k][3 * i + 1]) * Rf[3 * j + 1] +
-                                     real(s->R[k][3 * i + 2]) * Rf[3 * j + 2]);
-        for (int i = 0; i < 3; i++)
-            s->t[k][i] = to_f(real(s->t[k][i]) - (real(Rn[3 * i]) * tf[0] + real(Rn[3 * i + 1]) * tf[1] +
-                                                   real(Rn[3 * i + 2]) * tf[2]));
-        memcpy(s->R[k], Rn, sizeof(Rn));
-    }
-    for (int i = 0; i < 9; i++) s->R[f][i] = (i % 4 == 0) ? 1.0f : 0.0f;
+            s->t[k][i] = to_f(real(s->t[k][i]) + (real(s->R[k][3 * i]) * cf[0] + real(s->R[k][3 * i + 1]) * cf[1] +
+                                                   real(s->R[k][3 * i + 2]) * cf[2]));
     for (int i = 0; i < 3; i++) s->t[f][i] = 0.0f;
 }
 
-// Inverse of to_local: R_k <- R_k' R_f, t_k <- t_k' + R_k' t_f.
-void to_world(BaState *s, int nkf, int f, const float *Rf, const float *tf)
+// Inverse of to_local: t_k <- t_k' - R_k c_f.
+void to_world(BaState *s, int nkf, int f, const float *cf, const float *tf)
 {
     PhaseScope ps(VIO_PHASE_BA_BACKSUB);
-    for (int k = 0; k < nkf; k++) {
-        float tn[3], Rn[9];
+    for (int k = 0; k < nkf; k++)
         for (int i = 0; i < 3; i++)
-            tn[i] = to_f(real(s->t[k][i]) + real(s->R[k][3 * i]) * tf[0] + real(s->R[k][3 * i + 1]) * tf[1] +
-                         real(s->R[k][3 * i + 2]) * tf[2]);
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++)
-                Rn[3 * i + j] = to_f(real(s->R[k][3 * i]) * Rf[j] + real(s->R[k][3 * i + 1]) * Rf[3 + j] +
-                                     real(s->R[k][3 * i + 2]) * Rf[6 + j]);
-        memcpy(s->R[k], Rn, sizeof(Rn));
-        memcpy(s->t[k], tn, sizeof(tn));
-    }
-    memcpy(s->R[f], Rf, sizeof(float) * 9);  // the fixed keyframe comes back bit-exact
-    memcpy(s->t[f], tf, sizeof(float) * 3);
+            s->t[k][i] = to_f(real(s->t[k][i]) - (real(s->R[k][3 * i]) * cf[0] + real(s->R[k][3 * i + 1]) * cf[1] +
+                                                   real(s->R[k][3 * i + 2]) * cf[2]));
+    memcpy(s->t[f], tf, sizeof(float) * 3);  // the fixed keyframe comes back bit-exact
 }
 
 }  // namespace
@@ -425,19 +512,26 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.opt = opt;
     c.nkf = P->num_kf;
     c.np = P->num_points;
-    c.nv = (P->num_kf - 1) * 6;
+    c.vi = P->num_imu > 0;
+    c.vw = (P->vision_weight > 0.0f) ? P->vision_weight : 1.0f;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
     c.keep_w = opt->store_w || opt->reuse_linearization;
-    for (int k = 0, v = 0; k < c.nkf; k++) c.var_off[k] = (k == opt->fixed_kf) ? -1 : 6 * v++;
+    c.nv = 0;
+    for (int k = 0; k < c.nkf; k++) {
+        c.pose_off[k] = (k == opt->fixed_kf) ? -1 : c.nv;
+        if (k != opt->fixed_kf) c.nv += 6;
+        c.vb_off[k] = c.vi ? c.nv : -1;
+        if (c.vi) c.nv += 9;
+    }
 
     int status = BA_MAX_ITERATIONS;
-    float Rf[9], tf[3];
-    memcpy(Rf, s->R[opt->fixed_kf], sizeof(Rf));
+    float tf[3], cf[3];
     memcpy(tf, s->t[opt->fixed_kf], sizeof(tf));
     if (!alloc(c, arena)) {
         status = BA_ERR_ARENA;
     } else {
-        to_local(s, c.nkf, opt->fixed_kf, Rf, tf);
+        gauge_center(s->R[opt->fixed_kf], tf, cf);
+        to_local(s, c.nkf, opt->fixed_kf, cf);
         if (opt->min_inv_depth > 0.0f)  // start feasible
             for (int p = 0; p < c.np; p++)
                 if (s->inv_depth[p] < opt->min_inv_depth) {
@@ -445,7 +539,9 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                     rep->clamped++;
                 }
         int behind = 0, behind_new = 0;
-        float sse = evaluate(c, &s->R[0][0], &s->t[0][0], s->inv_depth, &behind);
+        float imu_sse = 0.0f;
+        float sse = evaluate(c, &s->R[0][0], &s->t[0][0], s->inv_depth, &s->v[0][0], &s->ba[0][0], &s->bg[0][0],
+                             &behind, &imu_sse);
         rep->initial_sse = sse;
         if (!(sse == sse) || sse > 3.0e38f) status = BA_ERR_NONFINITE;
         float radius = opt->initial_radius, decrease = 2.0f;
@@ -463,7 +559,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
             }
             rep->est_ops += pass;
             if (need_build) {
-                build_reduced(c, &s->R[0][0], &s->t[0][0], s->inv_depth, mu);
+                build_reduced(c, s, mu);
                 rep->linearizations++;
             } else {
                 reduce_damped(c, mu);  // rejected step: same linearization, new damping
@@ -482,11 +578,14 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
             bool accept = false;
             float sse_new = sse;
             float model = -1.0f;
+            float cand_imu = imu_sse;
             if (!solve_reduced(c)) {
                 rep->ldlt_failures++;
             } else {
                 model = backsub(c, s, mu);
-                sse_new = evaluate(c, c.candR, c.candT, c.candRho, &behind_new);
+                float imu_new = 0.0f;
+                sse_new = evaluate(c, c.candR, c.candT, c.candRho, c.candV, c.candBa, c.candBg, &behind_new, &imu_new);
+                if (sse_new == sse_new) cand_imu = imu_new;
                 if (behind_new > behind) {  // a step may not put more points behind cameras
                     rep->cheirality_rejects++;
                 } else if (model > 0.0f && sse_new == sse_new) {
@@ -508,6 +607,12 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                     memcpy(s->t[k], c.candT + 3 * k, sizeof(float) * 3);
                 }
                 memcpy(s->inv_depth, c.candRho, sizeof(float) * c.np);
+                if (c.vi) {
+                    memcpy(&s->v[0][0], c.candV, sizeof(float) * 3 * c.nkf);
+                    memcpy(&s->ba[0][0], c.candBa, sizeof(float) * 3 * c.nkf);
+                    memcpy(&s->bg[0][0], c.candBg, sizeof(float) * 3 * c.nkf);
+                }
+                imu_sse = cand_imu;
                 rep->successful++;
                 rep->clamped += c.n_clamped;
                 behind = behind_new;
@@ -531,7 +636,8 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
                 status = BA_CONVERGED_FUNCTION;
         }
         rep->final_sse = sse;
-        to_world(s, c.nkf, opt->fixed_kf, Rf, tf);
+        rep->final_imu_sse = imu_sse;
+        to_world(s, c.nkf, opt->fixed_kf, cf, tf);
     }
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
@@ -551,7 +657,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     //   backsub    (139|170) obs + 12 obs_tf + (16|17) np + 12 np_hf + 127 k - 126
     //   eval       (29|32) obs + 8 np + 63 k (k - 1)
     //   (store_w / reuse: backsub 12 obs_tf + 10 np + 12 np_hf + 127 k - 126)
-    // Once: one evaluation + gauge shift to/from the fixed keyframe (63 k each).
+    // Once: one evaluation + gauge shift to/from the fixed keyframe (18 k each).
     // k = keyframes; obs_hf / obs_tf: observations whose host / target keyframe is free;
     // np_hf: points with a free host; blocks: sum over points of m(m+1)/2, m = free
     // keyframes touched by the point (host + targets).
@@ -574,7 +680,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     // ldlt_factor: sum_j 3j + (nv-1-j)(2j+1); ldlt_solve: 2 nv (nv-1) + nv
     unsigned long ldlt = 2 * nv * (nv - 1) + nv;
     for (unsigned long j = 0; j < nv; j++) ldlt += 3 * j + (nv - 1 - j) * (2 * j + 1);
-    out->initial = (hub ? 32 : 29) * obs + 8 * np + 63 * k * (k - 1) + 2 * 63 * k;
+    out->initial = (hub ? 32 : 29) * obs + 8 * np + 63 * k * (k - 1) + 2 * 18 * k;
     // phase sums; np_hf cancels (schur -12, backsub +12)
     out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks +
                      (hub ? 34 : 32) * np + 126 * k * k + 13 * k - 138 + ldlt;

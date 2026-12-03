@@ -43,6 +43,7 @@ inline cfloat vabs(cfloat a) { opc_other(); return cfloat(std::fabs(a.v)); }
 inline cfloat vmin(cfloat a, cfloat b) { opc_other(); return cfloat(a.v < b.v ? a.v : b.v); }
 inline cfloat vmax(cfloat a, cfloat b) { opc_other(); return cfloat(a.v > b.v ? a.v : b.v); }
 inline cfloat vselect(bool c, cfloat a, cfloat b) { opc_other(); return c ? a : b; }
+inline cfloat vatan2(cfloat y, cfloat x) { opc_other(); return cfloat(std::atan2(y.v, x.v)); }
 inline float to_f(cfloat a) { return a.v; }
 inline bool is_finite(cfloat a) { opc_other(); return std::isfinite(a.v); }
 using real = cfloat;
@@ -56,11 +57,21 @@ inline float vabs(float a) { return std::fabs(a); }
 inline float vmin(float a, float b) { return a < b ? a : b; }
 inline float vmax(float a, float b) { return a > b ? a : b; }
 inline float vselect(bool c, float a, float b) { return c ? a : b; }
+inline float vatan2(float y, float x) { return std::atan2(y, x); }
 inline float to_f(float a) { return a; }
 inline bool is_finite(float a) { return std::isfinite(a); }
 using real = float;
 
 #endif
+
+/* double overloads: reference implementations in tests instantiate the same templates */
+inline double vsqrt(double a) { return std::sqrt(a); }
+inline double vsin(double a) { return std::sin(a); }
+inline double vcos(double a) { return std::cos(a); }
+inline double vabs(double a) { return std::fabs(a); }
+inline double vatan2(double y, double x) { return std::atan2(y, x); }
+inline double vselect(bool c, double a, double b) { return c ? a : b; }
+inline double to_d(double a) { return a; }
 
 }  // namespace vio
 

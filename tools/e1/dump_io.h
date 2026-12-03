@@ -30,6 +30,7 @@ struct WindowCase {
     BaProblem problem() const
     {
         BaProblem P;
+        std::memset(&P, 0, sizeof(P));
         P.num_kf = num_kf;
         P.num_points = static_cast<int>(host.size());
         P.num_obs = static_cast<int>(okf.size());

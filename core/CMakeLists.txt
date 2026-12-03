@@ -1,5 +1,5 @@
 # core library: no Eigen/Ceres/OpenCV, no exceptions/RTTI (dev_plan 1.2)
-set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp)
+set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp src/imu.cpp)
 set(VIO_CORE_FLAGS -fno-exceptions -fno-rtti -Wall -Wextra)
 
 add_library(vio_core STATIC ${VIO_CORE_SRC})
@@ -19,3 +19,11 @@ add_test(NAME test_core COMMAND test_core)
 add_executable(test_core_opcount tests/test_core.cpp)
 target_link_libraries(test_core_opcount vio_core_opcount)
 add_test(NAME test_core_opcount COMMAND test_core_opcount)
+
+add_executable(test_imu tests/test_imu.cpp)
+target_link_libraries(test_imu vio_core)
+add_test(NAME test_imu COMMAND test_imu)
+
+add_executable(test_imu_opcount tests/test_imu.cpp)
+target_link_libraries(test_imu_opcount vio_core_opcount)
+add_test(NAME test_imu_opcount COMMAND test_imu_opcount)
