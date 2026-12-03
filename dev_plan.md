@@ -117,14 +117,15 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **진행(1~2단계, `0beab4c`):** preintegration(`vio/imu.h`)과 IMU factor를 넣은 VI BA를 구현했고 합성 데이터 단위 테스트(`core/tests/test_imu.cpp`)를 통과했다. 고정 KF 기준 좌표 이동은 평행이동만 하도록 바꿨다.
 - **남은 단계(세부는 `TODO.md` E3):**
   3. (완료, `reports/E3.md`) 윈도우 공유 bias(데이터시트 잡음에서도 float32 수렴, nv 159 → 99)와 v/bias 선소거 envelope LDLᵀ로 반복당 연산 2539k → 1232k, arena 117 → 54 KB. VI 모드 연산 모델과 `max_ops`. preintegration 샘플당 −48%.
-  4. (완료, `reports/E3.md`) 정보 형태 prior + `ba_marginalize`, gauge 정합, 공유 bias random walk, 연산 모델. 연속 윈도우 합성 시뮬레이션에서 prior로 반복 16 → 4회. 소거된 KF의 host 점을 버리면(VINS식 재기준화의 이중 계산 제거) 60 s 위치 RMSE가 절반. 고유값 정리는 45배 비용에 이득 없음. float32 prior의 약한 방향 정밀도 한계는 후속(Schur double 또는 square-root).
+  4. (완료, `reports/E3.md`) 정보 형태 prior + `ba_marginalize`, gauge 정합, 공유 bias random walk, 연산 모델. 연속 윈도우 합성 시뮬레이션에서 prior로 반복 16 → 4회. 소거된 KF의 host 점을 버리면(VINS식 재기준화의 이중 계산 제거) 60 s 위치 RMSE가 절반. 고유값 정리는 45배 비용에 이득 없음. float32 prior의 약한 방향 정밀도 한계는 오프라인 double 기준선으로 오차 비중을 분리한 뒤, core에서는 float32 square-root(QR) 형태를 검토한다(타깃 DSP에 fp64 벡터 유닛 없음).
   5. VINS-Fusion 어댑터로 11개 시퀀스 평가(완료 기준), bias 표현 확정, warm start와 radius 이어받기.
   6. 같은 어댑터로 비용/품질 ablation: BA 점 공간 균등 상한과 점당 관측 상한, Powell dogleg(거부 step 재분해 없음), lazy relinearization, 오래된 KF 부분 동결, 역깊이 선최적화, 후반 redescending polish와 적응형 Huber.
 
 ### E4. 매 frame 경로 + 키프레임 분리
 
 - **작업:**
-  - **KLT:** 피라미드 Lucas-Kanade, 고정 패치. OpenCV(`calcOpticalFlowPyrLK`)를 그대로 쓴다. 실제 DSP 코드는 어차피 재작성하므로, core는 알고리즘 구성과 정확도를 검증하는 기준 역할에 집중한다. GFTT 또는 FAST 검출(OpenCV)은 키프레임에서만 한다.
+  - **전처리:** 1-pass lagged LUT 밝기 평활화(`HISTLAG_S4E`, `reports/X_clahe.md`)를 기본으로 매 프레임 적용한다. 이미지 전체 undistort는 하지 않고 추적된 점 좌표만 보정한다.
+  - **KLT:** 피라미드 Lucas-Kanade, 고정 패치. OpenCV(`calcOpticalFlowPyrLK`)를 그대로 쓴다. 실제 DSP 코드는 어차피 재작성하므로, core는 알고리즘 구성과 정확도를 검증하는 기준 역할에 집중한다. GFTT 또는 FAST 검출(OpenCV)은 키프레임이나 추적 점 부족 시 빈 격자 셀 ROI에서만 보충(lazy detection)한다.
   - **자이로 기반 KLT 초기값:** 직전 프레임부터 현재 프레임까지 자이로를 적분해 회전 R을 구한다. 각 점을 회전 homography `K·R·K⁻¹`로 옮긴 위치(깊이를 아는 점은 IMU 예측 pose로 재투영한 위치)에서 추적을 시작한다. 빠른 회전(UZH-FPV 같은 화면 전환)에서 추적 손실을 줄이는 것이 목적이다. 등속 외삽(VINS-Fusion 방식)과 예측 없음을 함께 비교한다.
   - **추적 손실과 실패 정책:**
     - 추적 점이 임계값 아래로 떨어지면 즉시 재검출하고, 그동안 pose는 IMU 전파로 유지한다.
@@ -196,12 +197,13 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **작업:**
   - **키프레임 지도:** 키프레임마다 pose, binary descriptor(BRIEF 또는 ORB, 점당 32 B), 3D 점(또는 host 역깊이)을 저장한다.
     - 키프레임 수와 키프레임당 특징점 수에 상한을 둔다. 중복 키프레임은 정리한다.
-    - descriptor 계산은 키프레임에서만 한다. 매 frame 경로에는 비용을 추가하지 않는다.
+    - descriptor 계산은 키프레임에서만 한다(트래킹 손실 후 재위치 추정 프레임 예외). 매 frame 경로에는 비용을 추가하지 않는다.
+    - **키포인트 구성 (KLT 3D + 보충 FAST 2D):** 기존 KLT 점(3D 있음)은 전부 descriptor를 추출하고, 장소 인식 recall과 매칭 밀도를 위해 FAST 2D 점을 보충해 총 250~500개 수준으로 유지한다. BoW 후보 검색은 전체 2D descriptor를 쓰고, 기하 검증(PnP)은 **현재 KF의 KLT 3D 점 ↔ 과거 KF의 전체 2D 점(KLT+FAST)**(또는 반대)으로 푼다.
   - **후보 검색:**
     - 키프레임 수가 작으면 전수 해밍 매칭(XOR + popcount)을 쓴다.
     - 키프레임 수가 크면 BoW(DBoW2식 어휘 트리) 또는 전역 descriptor를 쓴다. 어휘 크기는 메모리 예산 안에서 정한다.
   - **기하 검증:** 2D-3D 매칭 후 PnP RANSAC(EPnP 또는 P3P)으로 pose를 구하고, 인라이어 수와 재투영 오차로 수락 여부를 정한다.
-  - **좌표계 정렬:** IMU로 중력 방향을 알기 때문에, VIO 좌표계와 지도 좌표계 사이는 4-DoF(yaw + 위치)로 정렬한다. 루프 클로저에서는 4-DoF pose graph를 최적화한다.
+  - **좌표계 정렬 및 `odom`/`map` 분리:** IMU로 중력 방향을 알기 때문에, VIO 좌표계와 지도 좌표계 사이는 4-DoF(yaw + 위치)로 정렬한다. 실시간 VIO는 점프 없는 연속 `odom` pose만 출력하고, 루프 클로저·재위치 추정 보정은 별도 4-DoF `map → odom` 변환(pose graph)으로 분리한다.
   - **지도 저장/불러오기:** 직렬화 형식을 정의해 다음 세션에서 재사용한다(multi-session).
   - **core 범위:** 해밍 매칭, PnP, pose graph는 core 규칙(float32, arena, 계측)을 따른다. descriptor 추출은 E4처럼 OpenCV를 써도 되고, 비용은 해석적 모델로 추정한다.
 - **평가:**
@@ -214,6 +216,11 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 성공 시 위치/자세 오차(GT 대비).
   - 시도당 연산 수, 키프레임당 지도 메모리, 전체 지도 크기.
   - 루프 클로저를 켰을 때 ATE 개선량. 같은 시퀀스로 E3/E4 결과와 비교한다.
+
+### 장기 / 병렬 확장 트랙 (세부는 `TODO.md`)
+
+- **실내 지상 로봇(2D 주행) VIO 확장:** 6-DoF VIO 코어를 유지한 채 옵션 factor로 결합한다 — 휠 오도메트리 / 깊이(RGB-D·ToF·스테레오) factor(스케일 보강), ZUPT(정지 감지·$v=0$ soft prior·gyro bias 갱신), 평면 주행 soft prior(하드 고정 금지).
+- **로컬 매핑 병렬 트랙 (3D Projective TSDF → 2D z-band ESDF):** VIO 모션 트래킹과 깊이 기반 로컬 매핑 파이프라인을 분리한다. Voxel-centric Projective TSDF(고정 크기 voxel block 스트리밍) → 차체 높이 대역 2D 투영 → Separable 1D EDT / 2D Chamfer로 Nav2용 2D occupancy/ESDF 생성.
 
 ## 3. 보고서 템플릿 (`reports/E<n>.md`)
 
