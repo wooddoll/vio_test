@@ -328,6 +328,53 @@ inline void ldlt_solve(int n, const float *A, const float *inv_d, float *b)
     }
 }
 
+/* LDL^T restricted to the envelope: row i of the lower triangle is structurally zero left
+ * of column first[i] (first[i] <= i), and fill stays inside the envelope. Same result as
+ * ldlt_factor; the ops skipped are those with a zero factor. */
+inline int ldlt_factor_env(int n, float *A, const int *first, float *d, float *inv_d, float *tmp)
+{
+    for (int i = 0; i < n; i++)
+        for (int j = first[i]; j < i; j++) A[i * n + j] = A[j * n + i];
+    for (int j = 0; j < n; j++) {
+        const int fj = first[j];
+        real dj = A[j * n + j];
+        for (int k = fj; k < j; k++) {
+            const real ljk = A[j * n + k];
+            const real t = ljk * d[k];
+            tmp[k] = to_f(t);
+            dj -= ljk * t;
+        }
+        if (!(dj > real(0.0f)) || !is_finite(dj)) return -1;
+        const real id = real(1.0f) / dj;
+        d[j] = to_f(dj);
+        inv_d[j] = to_f(id);
+        for (int i = j + 1; i < n; i++) {
+            const int fi = first[i];
+            if (fi > j) continue;
+            real s = A[i * n + j];
+            for (int k = fi > fj ? fi : fj; k < j; k++) s -= real(A[i * n + k]) * tmp[k];
+            A[i * n + j] = to_f(s * id);
+        }
+    }
+    return 0;
+}
+
+inline void ldlt_solve_env(int n, const float *A, const int *first, const float *inv_d, float *b)
+{
+    for (int i = 0; i < n; i++) {
+        real s = b[i];
+        for (int k = first[i]; k < i; k++) s -= real(A[i * n + k]) * b[k];
+        b[i] = to_f(s);
+    }
+    for (int i = 0; i < n; i++) b[i] = to_f(real(b[i]) * inv_d[i]);
+    for (int i = n - 1; i >= 0; i--) {
+        real s = b[i];
+        for (int k = i + 1; k < n; k++)
+            if (first[k] <= i) s -= real(A[k * n + i]) * b[k];
+        b[i] = to_f(s);
+    }
+}
+
 /* Point back-substitution: d_rho = -(bp + sum_p W_p^T dc_p) * inv. */
 inline float point_backsub(int n, int vh, const int *vt, const float *wh, const float *wt,
                            float inv, float bp, const float *dc)

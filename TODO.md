@@ -32,14 +32,16 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 2단계: IMU factor를 넣은 VI BA(KF당 pose 6 + v/ba/bg 9, `BaProblem.imu`, `vision_weight`). 합성 11 KF 2.5 s: 잡음 없으면 정확히 복원, 1 px + IMU 잡음에서 10회 반복, 최종 cost가 참값 cost보다 낮음(pos 8 mm, rot 3 mrad, vel 3 cm/s). nv 159에서 반복당 약 2.5 M mul+add, solve(LDLᵀ)가 55%
 남은 단계는 아래 순서로 진행한다. 아이디어 번호는 `considerations.md` 절 번호. (내 제안)은 이번 계획 수립 때 추가한 항목.
 
-**3단계: 축소 시스템 구조와 bias 표현 (합성 데이터, 짧음)**
-- [ ] float32에서 bias random walk가 데이터시트 값(gyr_w 2e-6)이면 bias 정보(~1e12)가 preintegration 정보를 덮어 잡음 없이도 수렴하지 않음(VINS 설정값 acc_w 1e-3, gyr_w 1e-4는 정상). per-KF / 윈도우 공유 bias(nv 159 → 99) / 상대 bias 매개화를 데이터시트 잡음에서 수렴 여부와 연산으로 비교 (considerations 2, 4)
-- [ ] (내 제안) v/bias 선소거: 변수 순서를 [v/bias(KF 순, block-tridiagonal) → pose]로 두고 v/bias를 띠 행렬로 먼저 소거한 뒤 60×60 pose 블록만 dense `LDLᵀ`. 지금 solve가 VI BA 연산의 55%(반복당 1.4 M)인데, 추정 2~3배 절감. 공유 bias는 모든 KF에 연결되므로 맨 뒤에 둔다 (considerations 4)
-- [ ] VI 모드 연산 비용 모델(`ba_estimate_ops`)과 `max_ops` 지원(지금은 IMU와 함께 쓰면 거부)
-- [ ] (내 제안) preintegration 공분산 전파에서 A의 블록 구조(단위 블록, 0 블록) 활용: 샘플당 `A·cov·Aᵀ` 1458 mul → 약 500. 재적분 시 공분산 재사용(7.2)과 함께 측정
+**3단계: 축소 시스템 구조와 bias 표현** (`reports/E3.md`)
+- [x] 윈도우 공유 bias(`imu_shared_bias`): 데이터시트 bias random walk에서도 float32 수렴(KF별 bias는 미수렴), nv 159 → 99, arena 117 → 54 KB. 상대 bias 매개화는 공유 bias로 충분해 보류(윈도우 내 bias 변화 σ_w√T가 추정 오차보다 세 자릿수 작음)
+- [x] v/bias 선소거(envelope LDLᵀ, `vi_dense = 0` 기본): solve 1415k → 370k(KF별) / 197k(공유). 반복당 총 2539k → 1232k
+- [x] VI 모드 연산 모델(`ba_estimate_ops`)과 `max_ops`: 96개 구성 중 92개 정확, 4개 상한(경계 점)
+- [x] preintegration 공분산 전파 블록 구조: 샘플당 3301 → 1725 mul+add, 결과 비트 동일
+- [ ] 단일 윈도우는 스케일/속도/ba가 약하게 관측됨(30 시드 평균 최대 위치 오차 0.13 m, 모두 cost < 참값 cost). 4단계 prior로 연속 윈도우에서 얼마나 줄어드는지 측정
 
 **4단계: marginalization**
 - [ ] 정책: 가장 오래된 KF / 두 번째 최신 KF 소거(VINS식), FEJ prior
+- [ ] 공유 bias의 prior: 윈도우가 밀릴 때 bias random walk σ_w²·Δt를 prior 공분산에 더함. 연속 윈도우 합성 테스트(3단계 단일 윈도우 오차와 비교)
 - [ ] (내 제안) prior 형태 비교: (a) VINS식 고유값 절단 정보 행렬 vs (b) square-root marginalization(QR로 `J_prior` 직접 유지, Demmel et al. 2021). (b)는 float32에서 정밀도가 유지되고 고유값 분해가 필요 없어 DSP에 유리하다고 보고됨 (considerations 2)
 - [ ] prior 선형화점도 평행이동 `c_f`로 함께 옮기고 prior 정합 단위 테스트 (considerations 3)
 - [ ] 소거 시 저품질 점(저시차, 고잔차, 역깊이 고분산)은 marginalization Schur에서 제외 (7.2)

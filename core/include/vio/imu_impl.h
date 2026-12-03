@@ -214,46 +214,67 @@ void preint_add(P &p, const A *acc, const A *gyr, A dt_in)
         mtm(E, Jrbg, tmp);
         for (int i = 0; i < 9; i++) p.J_R_bg[i] = raw(tmp[i] - Jr1[i] * dt);
     }
-    // covariance of [theta, v, p]: cov <- A cov A^T + Q
+    // covariance of [theta, v, p]: cov <- A cov A^T + Q with the block structure of
+    //   A = [E^T 0 0; Mv I 0; h dt Mv  dt I  I],  Mv = -R_m [a]x Eh^T dt
+    // (10 3x3 products instead of two dense 9x9 products).
     {
-        T Am[81], C[81], AC[81];
-        for (int i = 0; i < 81; i++) {
-            Am[i] = T(0.0f);
-            C[i] = p.cov[i];
-        }
+        T C[3][3][9];  // C[a][b] = 3x3 block (a, b) of cov
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++)
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++) C[a][b][3 * i + j] = p.cov[9 * (3 * a + i) + 3 * b + j];
+        T Mv[9], MvT[9], X[3][3][9], Y[9];
+        for (int i = 0; i < 9; i++) Mv[i] = -RAxE[i] * dt;
         for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) {
-                Am[9 * i + j] = E[3 * j + i];                        // theta-theta: E^T
-                Am[9 * (3 + i) + j] = -RAxE[3 * i + j] * dt;         // v-theta
-                Am[9 * (6 + i) + j] = -h * RAxE[3 * i + j] * dt2;    // p-theta
+            for (int j = 0; j < 3; j++) MvT[3 * i + j] = Mv[3 * j + i];
+        const T hdt = h * dt;
+        // X = A cov
+        for (int b = 0; b < 3; b++) {
+            mtm(E, C[0][b], X[0][b]);
+            mm(Mv, C[0][b], Y);
+            for (int i = 0; i < 9; i++) {
+                X[1][b][i] = Y[i] + C[1][b][i];
+                X[2][b][i] = hdt * Y[i] + dt * C[1][b][i] + C[2][b][i];
             }
-        for (int i = 0; i < 3; i++) {
-            Am[9 * (3 + i) + 3 + i] = T(1.0f);
-            Am[9 * (6 + i) + 3 + i] = dt;
-            Am[9 * (6 + i) + 6 + i] = T(1.0f);
         }
-        for (int i = 0; i < 9; i++)
-            for (int j = 0; j < 9; j++) {
-                T s = T(0.0f);
-                for (int k = 0; k < 9; k++) s += Am[9 * i + k] * C[9 * k + j];
-                AC[9 * i + j] = s;
-            }
+        // Q = X A^T: Q_i0 = X_i0 E, Q_i1 = X_i0 Mv^T + X_i1, Q_i2 = h dt X_i0 Mv^T + dt X_i1 + X_i2
+        T Q[3][3][9], Z[9];
+        mm(X[0][0], E, Q[0][0]);
+        mm(X[0][0], MvT, Z);
+        for (int i = 0; i < 9; i++) {
+            Q[0][1][i] = Z[i] + X[0][1][i];
+            Q[0][2][i] = hdt * Z[i] + dt * X[0][1][i] + X[0][2][i];
+        }
+        mm(X[1][0], MvT, Z);
+        for (int i = 0; i < 9; i++) {
+            Q[1][1][i] = Z[i] + X[1][1][i];
+            Q[1][2][i] = hdt * Z[i] + dt * X[1][1][i] + X[1][2][i];
+        }
+        mm(X[2][0], MvT, Z);
+        for (int i = 0; i < 9; i++) Q[2][2][i] = hdt * Z[i] + dt * X[2][1][i] + X[2][2][i];
+        // noise: theta Jr Jr^T qg; v/p from B_a = [dR dt; dR dt^2/2] (dR dR^T = I)
         const T qg = T(p.gyr_n) * T(p.gyr_n) * dt, qa = T(p.acc_n) * T(p.acc_n) * dt;
         T JJ[9];
         mmt(Jr1, Jr1, JJ);
-        for (int i = 0; i < 9; i++)
-            for (int j = i; j < 9; j++) {
-                T s = T(0.0f);
-                for (int k = 0; k < 9; k++) s += AC[9 * i + k] * Am[9 * j + k];
-                // noise: theta Jr Jr^T qg; v/p from B_a = [dR dt; dR dt^2/2] (dR dR^T = I)
-                if (i < 3 && j < 3) s += JJ[3 * i + j] * qg;
-                if (i >= 3 && j >= 3 && (j - i) % 3 == 0) {
-                    const bool iv = i < 6, jv = j < 6;
-                    s += (iv && jv) ? qa : (iv ? h * dt * qa : T(0.25f) * dt2 * qa);
-                }
-                p.cov[9 * i + j] = raw(s);
-                p.cov[9 * j + i] = raw(s);
-            }
+        const T qvp = h * dt * qa, qpp = T(0.25f) * dt2 * qa;
+        for (int i = 0; i < 3; i++) {
+            const int d = 4 * i;
+            for (int j = 0; j < 3; j++) Q[0][0][3 * i + j] = Q[0][0][3 * i + j] + JJ[3 * i + j] * qg;
+            Q[1][1][d] = Q[1][1][d] + qa;
+            Q[1][2][d] = Q[1][2][d] + qvp;
+            Q[2][2][d] = Q[2][2][d] + qpp;
+        }
+        // upper blocks are computed; the diagonal blocks are symmetrized, the lower copied
+        for (int a = 0; a < 3; a++)
+            for (int b = a; b < 3; b++)
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++) {
+                        const int r = 3 * a + i, c = 3 * b + j;
+                        if (a == b && j < i) continue;
+                        const T v = Q[a][b][3 * i + j];
+                        p.cov[9 * r + c] = raw(v);
+                        p.cov[9 * c + r] = raw(v);
+                    }
     }
     // state
     for (int i = 0; i < 3; i++) {

@@ -116,7 +116,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **완료 기준:** 11개 시퀀스 ATE가 VINS-Fusion 대비 +10% 이내이고, 발산하는 시퀀스가 없다. 단계별 연산 수와 메모리를 보고한다.
 - **진행(1~2단계, `0beab4c`):** preintegration(`vio/imu.h`)과 IMU factor를 넣은 VI BA를 구현했고 합성 데이터 단위 테스트(`core/tests/test_imu.cpp`)를 통과했다. 고정 KF 기준 좌표 이동은 평행이동만 하도록 바꿨다.
 - **남은 단계(세부는 `TODO.md` E3):**
-  3. 축소 시스템 구조와 bias 표현: per-KF / 윈도우 공유 / 상대 bias를 float32 수렴과 연산으로 비교하고, v/bias를 띠 행렬로 먼저 소거한 뒤 pose 블록만 dense로 푸는 순서를 측정한다(solve가 VI BA 연산의 55%). VI 모드 연산 모델과 `max_ops`.
+  3. (완료, `reports/E3.md`) 윈도우 공유 bias(데이터시트 잡음에서도 float32 수렴, nv 159 → 99)와 v/bias 선소거 envelope LDLᵀ로 반복당 연산 2539k → 1232k, arena 117 → 54 KB. VI 모드 연산 모델과 `max_ops`. preintegration 샘플당 −48%.
   4. marginalization: VINS식 고유값 절단과 square-root(QR) prior를 float32 정밀도와 연산으로 비교, FEJ, prior 선형화점의 평행이동 정합 테스트, 소거 시 저품질 점 제외, best-parallax host 재기준화.
   5. VINS-Fusion 어댑터로 11개 시퀀스 평가(완료 기준), bias 표현 확정, warm start와 radius 이어받기.
   6. 같은 어댑터로 비용/품질 ablation: BA 점 공간 균등 상한과 점당 관측 상한, Powell dogleg(거부 step 재분해 없음), lazy relinearization, 오래된 KF 부분 동결, 역깊이 선최적화, 후반 redescending polish와 적응형 Huber.

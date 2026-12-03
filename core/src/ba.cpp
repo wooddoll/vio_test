@@ -31,11 +31,14 @@ struct Ctx {
     const BaProblem *P;
     const BaOptions *opt;
     int nkf, np, nv, L;
-    // Reduced-system layout: per keyframe its pose (6, absent for the fixed keyframe),
-    // then in visual-inertial mode velocity + biases (9).
+    // Reduced-system layout (see layout()): pose (6, absent for the fixed keyframe),
+    // velocity (3) and biases (6, per keyframe or shared) of each keyframe.
     int pose_off[VIO_MAX_KF];  // -1 for the fixed keyframe
-    int vb_off[VIO_MAX_KF];    // -1 in vision-only mode
+    int v_off[VIO_MAX_KF];     // visual-inertial mode only
+    int b_off[VIO_MAX_KF];     // [ba, bg]; the same offset for all keyframes when shared
     bool vi;                   // visual-inertial mode
+    bool shared;               // one bias pair for the window
+    int *env_first;            // envelope LDL^T (VI, !vi_dense): first column of each row
     float vw;                  // vision weight, 1 = unweighted (no scaling ops)
     float *candV, *candBa, *candBg;  // [nkf * 3] candidate velocity / biases
     // relative poses [h * MAX_KF + t]: R_th (9), t_th (3)
@@ -73,7 +76,6 @@ bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
             if (P->obs_kf[k] >= P->num_kf || P->obs_kf[k] == P->point_host[p]) return false;
     }
     if (P->num_imu < 0 || (P->num_imu > 0 && !P->imu)) return false;
-    if (P->num_imu > 0 && o->max_ops > 0) return false;  // cost model is vision-only for now
     for (int f = 0; f < P->num_imu; f++) {
         const ImuFactor &F = P->imu[f];
         if (F.kf_i < 0 || F.kf_i >= P->num_kf || F.kf_j < 0 || F.kf_j >= P->num_kf || F.kf_i == F.kf_j) return false;
@@ -120,6 +122,11 @@ bool alloc(Ctx &c, VioArena *a)
               c.Jh && c.Jt && c.z && c.wt && c.vt && c.candR && c.candT && c.candRho && c.active &&
               c.candV && c.candBa && c.candBg;
     c.sHpp = c.sBp = c.sWh = c.sWt = c.Hcc = nullptr;
+    c.env_first = nullptr;
+    if (ok && c.vi && !c.opt->vi_dense) {
+        c.env_first = arena_array<int>(a, nv);
+        ok = c.env_first != nullptr;
+    }
     if (ok && c.opt->reuse_linearization) {
         c.Hcc = arena_array<float>(a, nv * nv);
         ok = c.Hcc != nullptr;
@@ -216,15 +223,29 @@ void reduce_damped(Ctx &c, float mu_f)
     }
 }
 
-// IMU factors: whitened residual r (15) and Jacobian J (15 x 30) per factor; J^T J goes
-// into the upper triangle of H (S, or Hcc with reuse), J^T r into gs and gc, diag(J^T J)
-// into dc. Columns map to [pose_i, vb_i, pose_j, vb_j]; the fixed pose has none.
+// Global column of IMU-factor Jacobian column a (0..29: [pose_i, v_i, ba_i, bg_i, pose_j, ...]),
+// -1 for the fixed pose.
+inline int imu_col(const Ctx &c, int ki, int kj, int a)
+{
+    const int k = a < 15 ? ki : kj, l = a % 15;
+    if (l < 6) return c.pose_off[k] < 0 ? -1 : c.pose_off[k] + l;
+    if (l < 9) return c.v_off[k] + l - 6;
+    return c.b_off[k] + l - 9;
+}
+
+// Rows of the IMU residual that enter the cost: the bias random-walk rows are identically
+// zero with a shared bias.
+inline int imu_rows(const Ctx &c) { return c.shared ? 9 : 15; }
+
+// IMU factors: whitened residual r and Jacobian J (rows x 30) per factor; columns with the
+// same global variable (shared bias) are merged, then J^T J goes into the upper triangle of
+// H (S, or Hcc with reuse), J^T r into gs and gc, diag(J^T J) into dc.
 void imu_accumulate(Ctx &c, float *H, const float *R, const float *T, const float *V, const float *BA,
                     const float *BG)
 {
     PhaseScope ps(VIO_PHASE_BA_IMU);
     const BaProblem *P = c.P;
-    const int nv = c.nv;
+    const int nv = c.nv, nr = imu_rows(c);
     for (int f = 0; f < P->num_imu; f++) {
         const ImuFactor &F = P->imu[f];
         const int ki = F.kf_i, kj = F.kf_j;
@@ -232,24 +253,31 @@ void imu_accumulate(Ctx &c, float *H, const float *R, const float *T, const floa
         const imu::KfState<float> sj = {R + 9 * kj, T + 3 * kj, V + 3 * kj, BA + 3 * kj, BG + 3 * kj};
         real r[15], J[15 * 30];
         imu::factor_eval<real>(F.pre, si, sj, P->R_bc, P->p_bc, P->gravity, r, J);
-        int g[30];
+        // merged columns: Jm[i * 30 + m] for global variable g[m]
+        int g[30], nm = 0;
+        real Jm[15 * 30];
         for (int a = 0; a < 30; a++) {
-            const int k = a < 15 ? ki : kj, l = a % 15;
-            const int base = l < 6 ? c.pose_off[k] : c.vb_off[k];
-            g[a] = base < 0 ? -1 : base + (l < 6 ? l : l - 6);
-        }
-        for (int a = 0; a < 30; a++) {
-            const int ga = g[a];
+            const int ga = imu_col(c, ki, kj, a);
             if (ga < 0) continue;
+            int m = 0;
+            while (m < nm && g[m] != ga) m++;
+            if (m == nm) {
+                g[nm++] = ga;
+                for (int i = 0; i < nr; i++) Jm[30 * i + m] = J[30 * i + a];
+            } else {
+                for (int i = 0; i < nr; i++) Jm[30 * i + m] += J[30 * i + a];
+            }
+        }
+        for (int a = 0; a < nm; a++) {
+            const int ga = g[a];
             real gr = 0.0f;
-            for (int i = 0; i < 15; i++) gr += J[30 * i + a] * r[i];
+            for (int i = 0; i < nr; i++) gr += Jm[30 * i + a] * r[i];
             c.gs[ga] = to_f(real(c.gs[ga]) + gr);
             c.gc[ga] = to_f(real(c.gc[ga]) + gr);
-            for (int b = a; b < 30; b++) {
+            for (int b = a; b < nm; b++) {
                 const int gb = g[b];
-                if (gb < 0) continue;
                 real hab = 0.0f;
-                for (int i = 0; i < 15; i++) hab += J[30 * i + a] * J[30 * i + b];
+                for (int i = 0; i < nr; i++) hab += Jm[30 * i + a] * Jm[30 * i + b];
                 const int idx = ga < gb ? ga * nv + gb : gb * nv + ga;
                 H[idx] = to_f(real(H[idx]) + hab);
                 if (a == b) c.dc[ga] = to_f(real(c.dc[ga]) + hab);
@@ -271,7 +299,7 @@ real imu_cost(Ctx &c, const float *R, const float *T, const float *V, const floa
         const imu::KfState<float> sj = {R + 9 * kj, T + 3 * kj, V + 3 * kj, BA + 3 * kj, BG + 3 * kj};
         real r[15];
         imu::factor_eval<real>(F.pre, si, sj, P->R_bc, P->p_bc, P->gravity, r, static_cast<real *>(nullptr));
-        for (int i = 0; i < 15; i++) sum += r[i] * r[i];
+        for (int i = 0; i < imu_rows(c); i++) sum += r[i] * r[i];
     }
     return sum;
 }
@@ -342,8 +370,13 @@ void build_reduced(Ctx &c, const BaState *s, float mu_f)
 bool solve_reduced(Ctx &c)
 {
     PhaseScope ps(VIO_PHASE_BA_SOLVE);
-    if (kern::ldlt_factor(c.nv, c.S, c.ldl_d, c.ldl_inv, c.ldl_tmp) != 0) return false;
     for (int i = 0; i < c.nv; i++) c.delta[i] = -c.gs[i];
+    if (c.env_first) {
+        if (kern::ldlt_factor_env(c.nv, c.S, c.env_first, c.ldl_d, c.ldl_inv, c.ldl_tmp) != 0) return false;
+        kern::ldlt_solve_env(c.nv, c.S, c.env_first, c.ldl_inv, c.delta);
+        return true;
+    }
+    if (kern::ldlt_factor(c.nv, c.S, c.ldl_d, c.ldl_inv, c.ldl_tmp) != 0) return false;
     kern::ldlt_solve(c.nv, c.S, c.ldl_inv, c.delta);
     return true;
 }
@@ -413,11 +446,11 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
     }
     if (c.vi)
         for (int k = 0; k < c.nkf; k++) {
-            const int o = c.vb_off[k];
+            const int vo = c.v_off[k], bo = c.b_off[k];
             for (int i = 0; i < 3; i++) {
-                c.candV[3 * k + i] = to_f(real(s->v[k][i]) + c.delta[o + i]);
-                c.candBa[3 * k + i] = to_f(real(s->ba[k][i]) + c.delta[o + 3 + i]);
-                c.candBg[3 * k + i] = to_f(real(s->bg[k][i]) + c.delta[o + 6 + i]);
+                c.candV[3 * k + i] = to_f(real(s->v[k][i]) + c.delta[vo + i]);
+                c.candBa[3 * k + i] = to_f(real(s->ba[k][i]) + c.delta[bo + i]);
+                c.candBg[3 * k + i] = to_f(real(s->bg[k][i]) + c.delta[bo + 3 + i]);
             }
         }
     return to_f(real(0.5f) * model);
@@ -479,6 +512,74 @@ void to_world(BaState *s, int nkf, int f, const float *cf, const float *tf)
     memcpy(s->t[f], tf, sizeof(float) * 3);  // the fixed keyframe comes back bit-exact
 }
 
+// Variable layout. Vision-only: the free poses. Visual-inertial, vi_dense = 0: velocities and
+// per-keyframe biases in keyframe order, then the poses, then the shared bias. The
+// velocity / bias rows couple only to neighbouring keyframes, so their LDL^T rows are short
+// and the poses' rows start at their first IMU neighbour (envelope, env_first). vi_dense = 1:
+// per keyframe [pose, v, b], dense LDL^T.
+void layout(Ctx &c, int fixed_kf)
+{
+    c.nv = 0;
+    const bool dense = !c.vi || c.opt->vi_dense;
+    for (int k = 0; k < c.nkf; k++) {
+        c.v_off[k] = c.b_off[k] = -1;
+        if (!dense) {
+            c.v_off[k] = c.nv;
+            c.nv += 3;
+            if (!c.shared) {
+                c.b_off[k] = c.nv;
+                c.nv += 6;
+            }
+            continue;
+        }
+        c.pose_off[k] = (k == fixed_kf) ? -1 : c.nv;
+        if (k != fixed_kf) c.nv += 6;
+        if (c.vi) {
+            c.v_off[k] = c.nv;
+            c.nv += 3;
+            if (!c.shared) {
+                c.b_off[k] = c.nv;
+                c.nv += 6;
+            }
+        }
+    }
+    if (!dense)
+        for (int k = 0; k < c.nkf; k++) {
+            c.pose_off[k] = (k == fixed_kf) ? -1 : c.nv;
+            if (k != fixed_kf) c.nv += 6;
+        }
+    if (c.vi && c.shared) {
+        for (int k = 0; k < c.nkf; k++) c.b_off[k] = c.nv;
+        c.nv += 6;
+    }
+}
+
+// Envelope of the reduced system: the pose block is dense (shared points), each IMU factor
+// couples all variables of its two keyframes (and the shared bias).
+void build_envelope(Ctx &c)
+{
+    int *f = c.env_first;
+    for (int i = 0; i < c.nv; i++) f[i] = i;
+    int pmin = c.nv;
+    for (int k = 0; k < c.nkf; k++)
+        if (c.pose_off[k] >= 0 && c.pose_off[k] < pmin) pmin = c.pose_off[k];
+    for (int k = 0; k < c.nkf; k++)
+        for (int l = 0; l < 6 && c.pose_off[k] >= 0; l++)
+            if (pmin < f[c.pose_off[k] + l]) f[c.pose_off[k] + l] = pmin;
+    for (int fi = 0; fi < c.P->num_imu; fi++) {
+        const int ki = c.P->imu[fi].kf_i, kj = c.P->imu[fi].kf_j;
+        int lo = c.nv;
+        for (int a = 0; a < 30; a++) {
+            const int g = imu_col(c, ki, kj, a);
+            if (g >= 0 && g < lo) lo = g;
+        }
+        for (int a = 0; a < 30; a++) {
+            const int g = imu_col(c, ki, kj, a);
+            if (g >= 0 && lo < f[g]) f[g] = lo;
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" void ba_default_options(BaOptions *o)
@@ -495,6 +596,7 @@ extern "C" void ba_default_options(BaOptions *o)
     o->max_ops = 0;
     o->model_stop = 1;
     o->reuse_linearization = 0;
+    o->vi_dense = 0;
 }
 
 extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const BaOptions *opt,
@@ -516,13 +618,8 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.vw = (P->vision_weight > 0.0f) ? P->vision_weight : 1.0f;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
     c.keep_w = opt->store_w || opt->reuse_linearization;
-    c.nv = 0;
-    for (int k = 0; k < c.nkf; k++) {
-        c.pose_off[k] = (k == opt->fixed_kf) ? -1 : c.nv;
-        if (k != opt->fixed_kf) c.nv += 6;
-        c.vb_off[k] = c.vi ? c.nv : -1;
-        if (c.vi) c.nv += 9;
-    }
+    c.shared = c.vi && P->imu_shared_bias;
+    layout(c, opt->fixed_kf);
 
     int status = BA_MAX_ITERATIONS;
     float tf[3], cf[3];
@@ -530,6 +627,12 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     if (!alloc(c, arena)) {
         status = BA_ERR_ARENA;
     } else {
+        if (c.env_first) build_envelope(c);
+        if (c.shared)  // the shared bias starts from keyframe 0's
+            for (int k = 1; k < c.nkf; k++) {
+                memcpy(s->ba[k], s->ba[0], sizeof(float) * 3);
+                memcpy(s->bg[k], s->bg[0], sizeof(float) * 3);
+            }
         gauge_center(s->R[opt->fixed_kf], tf, cf);
         to_local(s, c.nkf, opt->fixed_kf, cf);
         if (opt->min_inv_depth > 0.0f)  // start feasible
@@ -646,24 +749,63 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     return status;
 }
 
+namespace {
+// ops of ldlt_factor_env + ldlt_solve_env (mul+add, as counted by the op-count build)
+unsigned long ldlt_env_ops(int n, const int *first)
+{
+    unsigned long ops = static_cast<unsigned long>(n);  // scaling by inv_d
+    for (int j = 0; j < n; j++) {
+        const int fj = first[j];
+        ops += 3ul * static_cast<unsigned long>(j - fj) + 2ul * static_cast<unsigned long>(j - fj);  // d_j, forward
+        for (int i = j + 1; i < n; i++) {
+            const int fi = first[i];
+            if (fi > j) continue;
+            ops += 2ul * static_cast<unsigned long>(j - (fi > fj ? fi : fj)) + 1;  // L_ij
+            ops += 2;  // backward substitution term of column j
+        }
+    }
+    return ops;
+}
+
+// IMU factor evaluation (imu::factor_eval<real>), measured on the op-count build
+// (test_imu report): with the 15 x 30 Jacobian / residual only.
+constexpr unsigned long kImuEvalJ = 5885, kImuEval = 653;
+}  // namespace
+
 extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEstimate *out)
 {
     // Exact fit on the op-count build (E2: 6.6k windows, 3..11 KF, gauge KF 0/5/10;
     // per-iteration cost from the difference of 2- and 1-iteration runs).
     // Per iteration, (no loss | Huber):
     //   linearize  (89|120) obs + (6|7) np + 63 k (k - 1)
-    //   schur      -94 obs + 300 obs_hf + 288 obs_tf + 72 blocks + 2 np - 12 np_hf + 12 k - 12
-    //   solve      LDL^T factor + solve, nv = 6 (k - 1)
-    //   backsub    (139|170) obs + 12 obs_tf + (16|17) np + 12 np_hf + 127 k - 126
+    //   schur      -94 obs + 300 obs_hf + 288 obs_tf + 72 blocks + 2 np - 12 np_hf + 2 nv
+    //   solve      LDL^T factor + solve (dense, or envelope in visual-inertial mode)
+    //   backsub    (139|170) obs + 12 obs_tf + (16|17) np + 12 np_hf + 6 nv + 91 (k - 1) + 1
     //   eval       (29|32) obs + 8 np + 63 k (k - 1)
-    //   (store_w / reuse: backsub 12 obs_tf + 10 np + 12 np_hf + 127 k - 126)
+    //   (store_w / reuse: backsub 12 obs_tf + 10 np + 12 np_hf + 6 nv + 91 (k - 1) + 1)
     // Once: one evaluation + gauge shift to/from the fixed keyframe (18 k each).
-    // k = keyframes; obs_hf / obs_tf: observations whose host / target keyframe is free;
-    // np_hf: points with a free host; blocks: sum over points of m(m+1)/2, m = free
-    // keyframes touched by the point (host + targets).
+    // k = keyframes, nv = reduced-system size (6 (k - 1) vision-only); obs_hf / obs_tf:
+    // observations whose host / target keyframe is free; np_hf: points with a free host;
+    // blocks: sum over points of m(m+1)/2, m = free keyframes touched by the point.
+    // Weighted vision (vision_weight != 1): 28 obs per Jacobian scaling (linearize, and
+    // backsub without W kept) + 1 per evaluation. Visual-inertial mode (E3 step 3, derived
+    // from the kernels and checked exactly in test_imu_opcount): per IMU factor
+    //   accumulate  kImuEvalJ + dup nr + nm (2 nr + 2) + nm (nm + 1) / 2 (2 nr + 1) + nm
+    //   cost        kImuEval + 2 nr                          (every evaluation)
+    // with nr residual rows (15, 9 with a shared bias), nm merged columns (30 minus 6 per
+    // fixed pose minus dup = 6 shared-bias duplicates); + 1 per evaluation, + 9 k
+    // candidate velocity / bias updates per back-substitution.
     const bool hub = o->huber_delta > 0.0f;
     const unsigned long k = static_cast<unsigned long>(P->num_kf);
-    const unsigned long nv = 6 * (k - 1);
+    Ctx c;
+    memset(&c, 0, sizeof(c));
+    c.P = P;
+    c.opt = o;
+    c.nkf = P->num_kf;
+    c.vi = P->num_imu > 0;
+    c.shared = c.vi && P->imu_shared_bias;
+    layout(c, o->fixed_kf);
+    const unsigned long nv = static_cast<unsigned long>(c.nv);
     unsigned long obs = 0, obs_hf = 0, obs_tf = 0, blocks = 0;
     for (int p = 0; p < P->num_points; p++) {
         const bool hf = P->point_host[p] != o->fixed_kf;
@@ -677,20 +819,48 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
         blocks += m * (m + 1) / 2;
     }
     const unsigned long np = static_cast<unsigned long>(P->num_points);
-    // ldlt_factor: sum_j 3j + (nv-1-j)(2j+1); ldlt_solve: 2 nv (nv-1) + nv
-    unsigned long ldlt = 2 * nv * (nv - 1) + nv;
-    for (unsigned long j = 0; j < nv; j++) ldlt += 3 * j + (nv - 1 - j) * (2 * j + 1);
+    unsigned long ldlt;
+    if (c.vi && !o->vi_dense) {
+        int first[VIO_MAX_KF * 15 + 6];
+        c.env_first = first;
+        build_envelope(c);
+        ldlt = ldlt_env_ops(c.nv, first);
+    } else {  // ldlt_factor: sum_j 3j + (nv-1-j)(2j+1); ldlt_solve: 2 nv (nv-1) + nv
+        ldlt = 2 * nv * (nv - 1) + nv;
+        for (unsigned long j = 0; j < nv; j++) ldlt += 3 * j + (nv - 1 - j) * (2 * j + 1);
+    }
+    const unsigned long kterms = 8 * nv + 91 * (k - 1) + 1;  // damping, model, pose updates
     out->initial = (hub ? 32 : 29) * obs + 8 * np + 63 * k * (k - 1) + 2 * 18 * k;
     // phase sums; np_hf cancels (schur -12, backsub +12)
-    out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks +
-                     (hub ? 34 : 32) * np + 126 * k * k + 13 * k - 138 + ldlt;
+    out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks + (hub ? 34 : 32) * np +
+                     126 * k * (k - 1) + kterms + ldlt;
     // W kept (store_w or reuse_linearization): back-substitution reads W instead of
-    // recomputing it, i.e. 12 obs_tf + 10 np + 12 np_hf + 127 k - 126.
+    // recomputing it, i.e. 12 obs_tf + 10 np + 12 np_hf + 6 nv + 91 (k - 1) + 1.
     const bool keep_w = o->store_w || o->reuse_linearization;
     if (keep_w) out->iteration -= (hub ? 170 : 139) * obs + (hub ? 7 : 6) * np;
     // Pass after a rejected step (reuse): Schur rank-1 + damping + solve + back-substitution
     // + evaluation; no linearization, no accumulation.
-    out->reuse = (hub ? 32 : 29) * obs + 72 * blocks + 20 * np + 63 * k * k + 76 * k - 138 + ldlt;
+    out->reuse = (hub ? 32 : 29) * obs + 72 * blocks + 20 * np + 63 * k * (k - 1) + kterms + ldlt;
+    const float vw = P->vision_weight;
+    if (vw > 0.0f && vw != 1.0f) {
+        out->initial += 1;
+        out->iteration += 28 * obs * (keep_w ? 1 : 2) + 1;
+        out->reuse += 1;
+    }
+    if (c.vi) {
+        const unsigned long nr = c.shared ? 9 : 15, dup = c.shared ? 6 : 0;
+        unsigned long acc = 0, cost = 0;
+        for (int f = 0; f < P->num_imu; f++) {
+            const ImuFactor &F = P->imu[f];
+            const unsigned long fixed = (F.kf_i == o->fixed_kf ? 6 : 0) + (F.kf_j == o->fixed_kf ? 6 : 0);
+            const unsigned long nm = 30 - fixed - dup;
+            acc += kImuEvalJ + dup * nr + nm * (2 * nr + 2) + nm * (nm + 1) / 2 * (2 * nr + 1) + nm;
+            cost += kImuEval + 2 * nr;
+        }
+        out->initial += cost + 1;
+        out->iteration += acc + cost + 1 + 9 * k;
+        out->reuse += cost + 1 + 9 * k;
+    }
     if (!o->reuse_linearization) out->reuse = out->iteration;
 }
 

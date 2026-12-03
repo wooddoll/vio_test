@@ -50,6 +50,12 @@ typedef struct BaProblem {
     float vision_weight;        /* sqrt information of vision residuals on the normalized
                                    plane (e.g. 460 / 1.5); 0 or 1 = unweighted. Needed with
                                    IMU factors, whose residuals are whitened */
+    int imu_shared_bias;        /* 1: one bias pair for the whole window (E3 step 3). The solver
+                                   starts from ba[0], bg[0] and returns the shared value in every
+                                   keyframe; the bias random-walk rows of the IMU factors drop
+                                   out (b_j - b_i = 0). Bias drift over a few seconds is far
+                                   below the bias estimation error, and the stiff random-walk
+                                   information (~1e12 with datasheet noise) never enters float32 */
 } BaProblem;
 
 typedef struct BaState {
@@ -83,8 +89,12 @@ typedef struct BaOptions {
     int reuse_linearization;   /* 1: keep the undamped blocks (W, H_pp, b_p, H_cc) of a pass;
                                   after a rejected step only the Schur elimination with the
                                   new damping is redone (arena + W + nv^2 floats) */
-    unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops; vision-only
-                                  mode only for now); an LM
+    int vi_dense;              /* visual-inertial layout: 0 (default) puts velocities and biases
+                                  first and the poses after them, and the LDL^T skips the zero
+                                  envelope (the velocity / bias chain is block-tridiagonal);
+                                  1 = per-keyframe interleaved layout with dense LDL^T
+                                  (comparison). Same solution up to rounding */
+    unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
                                   iteration is not started if it could exceed it. 0 = off */
 } BaOptions;
 
@@ -123,7 +133,8 @@ void ba_default_options(BaOptions *opt);
 int ba_solve(const BaProblem *problem, BaState *state, VioArena *arena,
              const BaOptions *options, BaReport *report);
 
-/* Op-cost model (mul+add of the float kernels), fitted exactly in E2 (reports/E2.md):
+/* Op-cost model (mul+add of the float kernels), fitted exactly in E2 (reports/E2.md),
+ * extended to the visual-inertial mode in E3:
  *   iteration = linearization + Schur accumulation + LDL^T + back-substitution + evaluation
  *   initial   = one evaluation + gauge shift to/from the fixed keyframe (once per solve)
  * Exact when no point is at its active bound and no LDL^T fails; an upper
