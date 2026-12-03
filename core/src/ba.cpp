@@ -1372,7 +1372,7 @@ namespace {
 // Square-root marginalization of kf_m (see BaMargOptions.sqrt). c.S / c.gs hold the vision
 // part (points hosted in kf_m eliminated) at the local state ls, cost_v its constant.
 int marg_sqrt(Ctx &c, BaState &ls, int kf_m, real cost_v, const BaState *s_in, BaPrior *out, VioArena *arena,
-              BaMargReport *rep, float vision_pivot)
+              BaMargReport *rep, float vision_pivot, bool gauge_project)
 {
     const BaProblem *P = c.P;
     const int nv = c.nv, bs = c.vi ? (c.shared ? 9 : 15) : 6;
@@ -1474,6 +1474,58 @@ int marg_sqrt(Ctx &c, BaState &ls, int kf_m, real cost_v, const BaState *s_in, B
                     a[perm[g]] = to_f(real(a[perm[g]]) + J[30 * i + k]);
                 }
                 a[nv] = to_f(r[i]);
+            }
+        }
+    }
+    // 3b. gauge_project: remove the four gauge directions of the whole window (local frame:
+    //     translation dt_k = -R_k d, yaw about g through the origin dtheta_k = -alpha R_k g^,
+    //     dv_k = alpha g^ x v_k) from the stacked rows, A <- A (I - Q Q^T). If A n = 0 for the
+    //     full-window direction n, the marginal has no information along its kept part: the
+    //     prior comes out gauge-free with no extra factorization.
+    if (gauge_project && c.vi) {
+        real Q[4 * (VIO_MAX_KF * 15 + 6)];
+        for (int i = 0; i < 4 * nv; i++) Q[i] = real(0.0f);
+        real gn = real(0.0f);
+        for (int i = 0; i < 3; i++) gn += real(P->gravity[i]) * P->gravity[i];
+        gn = vsqrt(gn);
+        real g[3];
+        for (int i = 0; i < 3; i++) g[i] = real(P->gravity[i]) / gn;
+        for (int k = 0; k < c.nkf; k++) {
+            const float *Rk = R + 9 * k, *vk = V + 3 * k;
+            const int po = c.pose_off[k], vo = c.v_off[k];
+            for (int a = 0; a < 3; a++)
+                for (int i = 0; i < 3; i++) Q[a * nv + perm[po + 3 + i]] = -real(Rk[3 * i + a]);
+            for (int i = 0; i < 3; i++)
+                Q[3 * nv + perm[po + i]] = -(real(Rk[3 * i]) * g[0] + real(Rk[3 * i + 1]) * g[1] + real(Rk[3 * i + 2]) * g[2]);
+            Q[3 * nv + perm[vo + 0]] = g[1] * vk[2] - g[2] * vk[1];
+            Q[3 * nv + perm[vo + 1]] = g[2] * vk[0] - g[0] * vk[2];
+            Q[3 * nv + perm[vo + 2]] = g[0] * vk[1] - g[1] * vk[0];
+        }
+        int m = 0;  // modified Gram-Schmidt
+        for (int j = 0; j < 4; j++) {
+            real *q = Q + j * nv;
+            for (int l = 0; l < m; l++) {
+                const real *ql = Q + l * nv;
+                real d = real(0.0f);
+                for (int i = 0; i < nv; i++) d += ql[i] * q[i];
+                for (int i = 0; i < nv; i++) q[i] -= d * ql[i];
+            }
+            real nn = real(0.0f);
+            for (int i = 0; i < nv; i++) nn += q[i] * q[i];
+            if (!(nn > real(1e-12f))) continue;
+            const real inv = real(1.0f) / vsqrt(nn);
+            real *dst = Q + m * nv;
+            for (int i = 0; i < nv; i++) dst[i] = q[i] * inv;
+            m++;
+        }
+        for (int p = 0; p < row; p++) {
+            float *a = A + p * C;
+            for (int j = 0; j < m; j++) {
+                const real *q = Q + j * nv;
+                real d = real(0.0f);
+                for (int i = 0; i < nv; i++) d += real(a[i]) * q[i];
+                if (to_f(d) == 0.0f) continue;
+                for (int i = 0; i < nv; i++) a[i] = to_f(real(a[i]) - d * q[i]);
             }
         }
     }
@@ -1602,7 +1654,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             cost -= real(bp) * bp * inv;
         }
         if (mo->sqrt) {
-            status = marg_sqrt(c, ls, kf_m, cost, s_in, out, arena, rep, mo->vision_pivot);
+            status = marg_sqrt(c, ls, kf_m, cost, s_in, out, arena, rep, mo->vision_pivot, mo->gauge_project != 0);
         } else {  // information form
         if (c.vi) imu_accumulate(c, c.S, R, T, &ls.v[0][0], &ls.ba[0][0], &ls.bg[0][0], kf_m, &cost);
         if (c.prior) {
@@ -1757,7 +1809,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             }
         }
         }  // information form
-        if (status == 0 && mo->gauge_project && out->vi) prior_gauge_project(out, P->gravity);
+        if (status == 0 && mo->gauge_project && !mo->sqrt && out->vi) prior_gauge_project(out, P->gravity);
     }
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
@@ -1833,7 +1885,7 @@ void prior_gauge_project(BaPrior *pr, const float *gravity)
                 const real *q = Q + j * n;
                 real d = real(0.0f);
                 for (int c = 0; c < n; c++) d += real(R[r * n + c]) * q[info_of_sq(pr, c)];
-                if (d == real(0.0f)) continue;
+                if (to_f(d) == 0.0f) continue;
                 for (int c = 0; c < n; c++) R[r * n + c] = to_f(real(R[r * n + c]) - d * q[info_of_sq(pr, c)]);
             }
         }
@@ -1859,7 +1911,7 @@ void prior_gauge_project(BaPrior *pr, const float *gravity)
             for (int cc = c + 1; cc < n; cc++) {
                 real d = real(0.0f);
                 for (int r = c; r <= last; r++) d += real(v[r]) * R[r * n + cc];
-                if (d == real(0.0f)) continue;
+                if (to_f(d) == 0.0f) continue;
                 d = d * beta;
                 for (int r = c; r <= last; r++) R[r * n + cc] = to_f(real(R[r * n + cc]) - d * v[r]);
             }
