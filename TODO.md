@@ -56,6 +56,8 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 어댑터: 로컬 GPL 브랜치 `vio-core-backend`(`VINS_CORE_*` 환경변수, `scripts/run_vins.sh`가 전달). 같은 상태에서 core cost = Ceres cost(808.25 vs 808.06). core 수정: prior-only VI 소거, 부분 구속 KF 소거 ridge 재시도
 - [x] **E3 권장 구성 확정(2026-12-04):** sqrt prior + 4-DoF gauge + gauge 투영 + 상수 버림. 혼돈 시퀀스 5회 반복 발산 1/20(VINS 3/20, clean_fg 4/20). 완료 기준을 "발산률 ≤ VINS, ATE가 VINS 실행 분포 안"으로 재정의(VINS 자체 변동 때문, `reports/E3.md`)
 - [ ] 남은 격차: V2_02 정확도 +16~124%(발산은 안 함), MH_01 +12%, V1_03 +17%(둘 다 재현됨)
+- [ ] **(안정성 최우선) 초기화 품질 판정 + 재초기화:** sqrt_g4_gp 발산 3건 모두 초기화 불량(첫 solve cost 4천~9만) 뒤. 첫 solve cost/IMU 잔차/특징점 붕괴로 불량 초기화를 감지해 재초기화하는 정책을 어댑터에서 먼저 시험하고, E4 자체 초기화 설계(정지 판정, 초기 prior)에 반영
+- [x] (6단계) 점당 관측 상한 4: 최악 solve −37%지만 혼돈 시퀀스 발산 2/20 → 기각. 점 상한 100/60: V1_02 +21~35% → 기각. 반복 끝까지(ftol 1e-9): 효과 없음 → 기각
 - [x] 실행 간 변동 원인: VINS 프레임 parity(`VINS_FRAME_PARITY`)로는 재현성 안 생김 → 비동기 KLT 예측. 반복 통계로 판단
 - [ ] (이전 기록) **11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음** — 1차(`reports/E3.md` 5단계): 8개는 VINS 수준(−67~+46%), MH_04/V1_03/V2_03에서 간헐 발산. solve 2.5 ms vs Ceres 15.7 ms
 - [x] float32 정보 형태 prior는 실데이터에서 부정치가 됨(raw는 MH_01 57 s 발산) → 고유값 정리(18.7M/회) 필수. LDLᵀ pivot 클램프(`clean = 2`, 0.97M)는 bias 정보를 잃어 기본값 불가
