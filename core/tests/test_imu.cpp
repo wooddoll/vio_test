@@ -701,6 +701,7 @@ static void test_prior_only_marg(const BaPrior &prior, const std::vector<float> 
     ba_default_options(&opt);
     BaMargOptions mo;
     ba_marg_default_options(&mo);
+    mo.sqrt = prior.has_sqrt;
     static BaPrior out;
     BaMargReport mr;
     // newest prior block whose pose the prior constrains (other than the first, which also
@@ -765,7 +766,7 @@ static void test_prior_only_marg(const BaPrior &prior, const std::vector<float> 
 static void test_marginalization()
 {
     for (int shared = 0; shared <= 1; shared++)
-        for (int clean = 0; clean <= 2; clean++) {
+        for (int clean = 0; clean <= 3; clean++) {  // 3: square-root marginalization
             const ViWindow w = make_vi_window(1.0 / 460, 1.0, 5);
             BaProblem P = problem_of(w, true);
             P.imu_shared_bias = shared;
@@ -791,12 +792,36 @@ static void test_marginalization()
             static BaPrior prior;
             BaMargOptions mo;
             ba_marg_default_options(&mo);
-            mo.clean = clean;
+            mo.clean = clean == 3 ? 0 : clean;
+            mo.sqrt = clean == 3;
             BaMargReport mr;
             vio_opcount_reset();
             ba_marginalize(&P, &st, &opt, 0, &mo, &prior, &arena, &mr);
             const VioOpCount om = vio_opcount_table()[VIO_PHASE_MARGINALIZE];
             CHECK(mr.status == 0, "marginalization failed (%d)", mr.status);
+            if (clean == 3) {  // same quadratic as the information form
+                static BaPrior pinfo;
+                BaMargOptions m0;
+                ba_marg_default_options(&m0);
+                BaMargReport r0;
+                ba_marginalize(&P, &st, &opt, 0, &m0, &pinfo, &arena, &r0);
+                double eh = 0, hmax = 0, eb = 0, bmax = 0;
+                const int n = prior.dim;
+                for (int i = 0; i < n; i++) {
+                    eb = std::fmax(eb, std::fabs(prior.b[i] - pinfo.b[i]));
+                    bmax = std::fmax(bmax, std::fabs(pinfo.b[i]));
+                    for (int j = 0; j < n; j++) {
+                        eh = std::fmax(eh, std::fabs(prior.H[i * n + j] - pinfo.H[i * n + j]));
+                        hmax = std::fmax(hmax, std::fabs(pinfo.H[i * n + j]));
+                    }
+                }
+                std::printf("sqrt marginalization (%s bias): rank %d, vision rows %d, |H - H_info| %.2e (max %.2e), "
+                            "|b - b_info| %.2e (max %.2e), c %.3f vs %.3f\n",
+                            shared ? "shared" : "per-KF", mr.rank, mr.vision_rows, eh, hmax, eb, bmax, prior.c,
+                            pinfo.c);
+                CHECK(pinfo.dim == n && eh < 1e-4 * hmax && eb < 1e-3 * bmax && std::fabs(prior.c - pinfo.c) < 1e-3 * pinfo.c,
+                      "sqrt marginalization differs from the information form");
+            }
             for (int i = 0; i < prior.num_kf; i++) prior.kf[i]--;  // renumber for the sub-window
             const SubWindow sw = drop_first_kf(w, rho);
             BaProblem Q = P;
@@ -892,7 +917,7 @@ static void test_marginalization()
                 // same cost (reports/E3.md); bounded here, quantified by the sequence test
                 CHECK(dp < 0.03 && dr < 2e-4, "re-solve far from the full-window optimum");
             }
-            if (!clean) test_prior_only_marg(prior, sw.rho, [&](BaState &s2, std::vector<float> &r2) {
+            if (clean == 0 || clean == 3) test_prior_only_marg(prior, sw.rho, [&](BaState &s2, std::vector<float> &r2) {
                 restricted(s2, r2, 0, 0.0f);
             }, Q, &arena);
         }
@@ -973,19 +998,67 @@ static void test_bias_walk()
                     ds ? "datasheet" : "VINS noise", eh, hmax, hdiff, eb, bmax);
         CHECK(eh < 1e-5 * hmax && eb < 1e-4 * bmax, "bias walk deviates from the covariance form");
     }
+    // square-root form: R (bias first), compared with the same covariance-form reference
+    for (int ds = 0; ds <= 1; ds++) {
+        const ImuNoise &nz = ds ? kSim : kNoise;
+        static BaPrior pr;
+        std::memset(&pr, 0, sizeof(pr));
+        pr.num_kf = 2;
+        pr.vi = 1;
+        pr.shared_bias = 1;
+        pr.dim = 2 * 9 + 6;
+        pr.has_sqrt = 1;
+        const int n = pr.dim;
+        auto info = [&](int sq) { return sq < 6 ? 18 + sq : sq - 6; };
+        for (int a = 0; a < n; a++) {
+            for (int k = a; k < n; k++) pr.R[a * n + k] = (float)((a < 6 ? 1e2 : 1e3) * (U(rng) + (k == a ? 3.0 : 0.0)));
+            pr.r[a] = (float)(10.0 * U(rng));
+        }
+        std::vector<double> H(n * n, 0.0), b(n, 0.0);
+        for (int i2 = 0; i2 < n; i2++) {
+            for (int k = 0; k < n; k++) b[info(i2)] += (double)pr.R[k * n + i2] * pr.r[k];
+            for (int j2 = 0; j2 < n; j2++)
+                for (int k = 0; k < n; k++) H[info(i2) * n + info(j2)] += (double)pr.R[k * n + i2] * pr.R[k * n + j2];
+        }
+        const double dt = 0.25;
+        ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w);
+        std::vector<double> Hi, Cv, Hn;
+        inv_d(n, H, Hi);
+        Cv = Hi;
+        for (int a = 0; a < 6; a++)
+            Cv[(18 + a) * n + 18 + a] += (a < 3 ? nz.acc_w * nz.acc_w : nz.gyr_w * nz.gyr_w) * dt;
+        inv_d(n, Cv, Hn);
+        double eh = 0, hmax = 0, eb = 0, bmax = 0;
+        for (int i2 = 0; i2 < n; i2++) {
+            double bn = 0;
+            for (int j2 = 0; j2 < n; j2++) {
+                double hb = 0;
+                for (int k = 0; k < n; k++) hb += Hi[j2 * n + k] * b[k];
+                bn += Hn[i2 * n + j2] * hb;
+                eh = std::fmax(eh, std::fabs(pr.H[i2 * n + j2] - Hn[i2 * n + j2]));
+                hmax = std::fmax(hmax, std::fabs(Hn[i2 * n + j2]));
+            }
+            eb = std::fmax(eb, std::fabs(pr.b[i2] - bn));
+            bmax = std::fmax(bmax, std::fabs(bn));
+        }
+        std::printf("bias walk sqrt (%s): |H' - ref| %.2e (max %.2e), |b' - ref| %.2e (max %.2e)\n",
+                    ds ? "datasheet" : "VINS noise", eh, hmax, eb, bmax);
+        CHECK(eh < 1e-5 * hmax && eb < 1e-4 * bmax, "sqrt bias walk deviates from the covariance form");
+    }
 }
 
 // ---- 6. sliding window over a synthetic sequence -----------------------------------------
 struct SeqCfg {
     const char *name;
     int prior;   // 0: no marginalization (information of the oldest keyframe dropped)
-    int clean;   // BaMargOptions.clean
+    int clean;   // BaMargOptions.clean; 3 = square-root marginalization (BaMargOptions.sqrt)
     int shared;  // BaProblem.imu_shared_bias
     ImuNoise est;
     int rehost = 0;  // points hosted in the marginalized keyframe: 0 VINS (marginalized, then
                      // re-hosted with their remaining observations: those count twice),
                      // 1 marginalized and dropped, 2 surviving points are not marginalized
                      // but re-hosted (only their observation in the dropped keyframe is lost)
+    int free_gauge = 0;  // BaOptions.free_gauge once a prior exists
 };
 struct SeqStats {
     double pos_rmse = 0, pos_max = 0, pos_end = 0, rot_rmse = 0, vel_rmse = 0, ba_end = 0, bg_end = 0;
@@ -1202,9 +1275,32 @@ static SeqStats run_sequence(const SeqCfg &cfg, double duration, unsigned seed)
         BaOptions opt;
         ba_default_options(&opt);
         opt.max_iterations = 30;
+        opt.free_gauge = P.prior ? cfg.free_gauge : 0;
         BaReport rep;
         vio_opcount_reset();
+        double dbg_p0 = 0, dbg_r0 = 0, dbg_v0 = 0;
+        if (std::getenv("VIO_TEST_GAUGE_DEBUG")) kf_err(a, dbg_p0, dbg_r0, dbg_v0);
+        float dbg_t0[3];
+        std::memcpy(dbg_t0, S.t[0], sizeof(dbg_t0));
+        float dbg_R0[9];
+        std::memcpy(dbg_R0, S.R[0], sizeof(dbg_R0));
         ba_solve(&P, &S, &arena, &opt, &rep);
+        if (std::getenv("VIO_TEST_GAUGE_DEBUG")) {
+            double c0[3], c1[3];
+            for (int i = 0; i < 3; i++) {
+                c0[i] = -(dbg_R0[i] * dbg_t0[0] + dbg_R0[3 + i] * dbg_t0[1] + dbg_R0[6 + i] * dbg_t0[2]);
+                c1[i] = -(S.R[0][i] * S.t[0][0] + S.R[0][3 + i] * S.t[0][1] + S.R[0][6 + i] * S.t[0][2]);
+            }
+            double Rd[9];
+            for (int i = 0; i < 9; i++) Rd[i] = S.R[0][i];
+            double R0d[9];
+            for (int i = 0; i < 9; i++) R0d[i] = dbg_R0[i];
+            std::printf("  win %3d %-12s kf0 err before p %.4f r %.5f | kf0 move |dc| %.2e dR %.2e | status %d it %d ldlt %d sse %.1f\n", a,
+                        cfg.name, dbg_p0, dbg_r0,
+                        std::sqrt((c1[0] - c0[0]) * (c1[0] - c0[0]) + (c1[1] - c0[1]) * (c1[1] - c0[1]) +
+                                  (c1[2] - c0[2]) * (c1[2] - c0[2])),
+                        rot_angle(Rd, R0d), rep.status, rep.iterations, rep.ldlt_failures, rep.final_sse);
+        }
         double ops = 0;
         for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
             ops += (double)(vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add);
@@ -1244,7 +1340,8 @@ static SeqStats run_sequence(const SeqCfg &cfg, double duration, unsigned seed)
             // the prior must be in window numbering for ba_marginalize, as in P
             BaMargOptions mo;
             ba_marg_default_options(&mo);
-            mo.clean = cfg.clean;
+            mo.clean = cfg.clean == 3 ? 0 : cfg.clean;
+            mo.sqrt = cfg.clean == 3;
             BaMargReport mr;
             vio_opcount_reset();
             // rehost 2: points that will be re-hosted in the next window stay out of the prior
@@ -1349,6 +1446,14 @@ static void test_sliding_window()
         {"prior raw", 1, 0, 1, kNoise},
         {"prior eigen-clean", 1, 1, 1, kNoise},
         {"prior LDL-clean", 1, 2, 1, kNoise},
+        {"prior sqrt", 1, 3, 1, kNoise},
+        {"prior sqrt, datasheet", 1, 3, 1, kSim},
+        {"prior sqrt, per-KF bias", 1, 3, 0, kNoise},
+        {"prior sqrt, free gauge", 1, 3, 1, kNoise, 0, 1},
+        {"prior eigen-clean, free gauge", 1, 1, 1, kNoise, 0, 1},
+        {"prior sqrt, 4-DoF gauge", 1, 3, 1, kNoise, 0, 2},
+        {"prior eigen-clean, 4-DoF gauge", 1, 1, 1, kNoise, 0, 2},
+        {"prior raw, 4-DoF gauge", 1, 0, 1, kNoise, 0, 2},
         {"prior LDL-clean, drop hosted", 1, 2, 1, kNoise, 1},
         {"prior raw, datasheet", 1, 0, 1, kSim},
         {"prior raw, per-KF bias", 1, 0, 0, kNoise},
@@ -1359,7 +1464,9 @@ static void test_sliding_window()
     };
     const int nc = (int)(sizeof(cfgs) / sizeof(cfgs[0]));
     std::vector<SeqStats> mean(nc);
+    const char *only = std::getenv("VIO_TEST_SEQ_ONLY");  // run only configs whose name contains it
     for (int c = 0; c < nc; c++) {
+        if (only && !std::strstr(cfgs[c].name, only)) continue;
         SeqStats m;
         for (int sd = 0; sd < seeds; sd++) {
             const SeqStats r = run_sequence(cfgs[c], duration, 300 + sd);
@@ -1387,6 +1494,7 @@ static void test_sliding_window()
         if (vio_opcount_enabled()) std::printf(", BA %.0f kops/window, marg %.0f kops", m.ba_kops, m.marg_kops);
         std::printf("\n");
     }
+    if (only) return;
     CHECK(mean[1].pos_rmse < mean[0].pos_rmse, "marginalization prior does not improve the trajectory");
     CHECK(mean[1].marg_fail == 0 && mean[2].marg_fail == 0, "marginalization failed in the sequence");
 }

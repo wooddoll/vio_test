@@ -44,6 +44,8 @@ struct Ctx {
     int *pmap;
     float *pH, *pdx, *pg;
     float cf[3];               // current gauge shift: t_local = t_world + R c_f
+    int gauge4;                // free_gauge == 2: anchor keyframe (penalised yaw + position), else -1
+    float gu[3];               // anchor camera-frame gravity direction (yaw axis), set per build
     float vw;                  // vision weight, 1 = unweighted (no scaling ops)
     float *candV, *candBa, *candBg;  // [nkf * 3] candidate velocity / biases
     // relative poses [h * MAX_KF + t]: R_th (9), t_th (3)
@@ -232,6 +234,28 @@ int gather(Ctx &c, int p, const float *T)
 // reuse_linearization: S = Hcc - sum_p W_p W_p^T / (hpp + mu D_p) + mu D_c, gs = gc - ...
 // from the stored undamped blocks of the last pass. A rejected step only changes mu, so
 // it repeats this instead of linearizing again.
+// 4-DoF gauge (free_gauge == 2): stiff penalty w (I_3 on the anchor's translation increment,
+// u u^T on its rotation increment, u = R_a g / |g|). In the local frame the anchor sits at
+// the origin, so a world yaw leaves its t unchanged and maps to the rotation increment
+// -alpha u, and its camera centre moves by -R_a^T dt: these four directions are the
+// visual-inertial null space at the anchor.
+void add_gauge(Ctx &c)
+{
+    if (c.gauge4 < 0) return;
+    const int o = c.pose_off[c.gauge4], nv = c.nv;
+    float dmax = 1.0f;
+    for (int i = 0; i < 6; i++) {
+        const float d = c.S[(o + i) * nv + o + i];
+        if (d > dmax) dmax = d;
+    }
+    const real w = real(dmax) * real(1e4f);
+    for (int i = 0; i < 3; i++) {
+        c.S[(o + 3 + i) * nv + o + 3 + i] = to_f(real(c.S[(o + 3 + i) * nv + o + 3 + i]) + w);
+        for (int j = 0; j < 3; j++)
+            c.S[(o + i) * nv + o + j] = to_f(real(c.S[(o + i) * nv + o + j]) + w * c.gu[i] * c.gu[j]);
+    }
+}
+
 void reduce_damped(Ctx &c, float mu_f)
 {
     PhaseScope ps(VIO_PHASE_BA_SCHUR);
@@ -253,6 +277,7 @@ void reduce_damped(Ctx &c, float mu_f)
         const int k = i * nv + i;
         c.S[k] = to_f(real(c.S[k]) + mu * clampd(c.dc[i]));
     }
+    add_gauge(c);
 }
 
 // Global column of IMU-factor Jacobian column a (0..29: [pose_i, v_i, ba_i, bg_i, pose_j, ...]),
@@ -480,6 +505,16 @@ real prior_cost(Ctx &c, const float *R, const float *T, const float *V, const fl
 // One pass: reduced system S, gs (Schur rhs), gc, dc with damping mu.
 void build_reduced(Ctx &c, const BaState *s, float mu_f)
 {
+    if (c.gauge4 >= 0) {
+        const float *Ra = s->R[c.gauge4], *g = c.P->gravity;
+        real u[3], n2 = real(0.0f);
+        for (int i = 0; i < 3; i++) {
+            u[i] = real(Ra[3 * i]) * g[0] + real(Ra[3 * i + 1]) * g[1] + real(Ra[3 * i + 2]) * g[2];
+            n2 += u[i] * u[i];
+        }
+        const real inv = real(1.0f) / vsqrt(n2);
+        for (int i = 0; i < 3; i++) c.gu[i] = to_f(u[i] * inv);
+    }
     const float *R = &s->R[0][0], *T = &s->t[0][0], *rho = s->inv_depth;
     const BaProblem *P = c.P;
     const int nv = c.nv, L = c.L;
@@ -538,6 +573,7 @@ void build_reduced(Ctx &c, const BaState *s, float mu_f)
         const int k = i * nv + i;
         c.S[k] = to_f(real(c.S[k]) + mu * clampd(c.dc[i]));
     }
+    add_gauge(c);
 }
 
 // Solve S delta = -gs. Returns false if S is not positive definite.
@@ -681,14 +717,14 @@ void to_local(BaState *s, int nkf, int f, const float *cf)
 }
 
 // Inverse of to_local: t_k <- t_k' - R_k c_f.
-void to_world(BaState *s, int nkf, int f, const float *cf, const float *tf)
+void to_world(BaState *s, int nkf, int f, const float *cf, const float *tf, bool restore = true)
 {
     PhaseScope ps(VIO_PHASE_BA_BACKSUB);
     for (int k = 0; k < nkf; k++)
         for (int i = 0; i < 3; i++)
             s->t[k][i] = to_f(real(s->t[k][i]) - (real(s->R[k][3 * i]) * cf[0] + real(s->R[k][3 * i + 1]) * cf[1] +
                                                    real(s->R[k][3 * i + 2]) * cf[2]));
-    memcpy(s->t[f], tf, sizeof(float) * 3);  // the fixed keyframe comes back bit-exact
+    if (restore) memcpy(s->t[f], tf, sizeof(float) * 3);  // the fixed keyframe comes back bit-exact
 }
 
 // Variable layout. Vision-only: the free poses. Visual-inertial, vi_dense = 0: velocities and
@@ -782,6 +818,7 @@ extern "C" void ba_default_options(BaOptions *o)
     o->min_inv_depth = 1e-3f;
     o->huber_delta = 0.0f;
     o->fixed_kf = 0;
+    o->free_gauge = 0;
     o->store_w = 0;
     o->max_ops = 0;
     o->model_stop = 1;
@@ -800,6 +837,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
 
     Ctx c;
     memset(&c, 0, sizeof(c));
+    c.gauge4 = -1;
     c.P = P;
     c.opt = opt;
     c.nkf = P->num_kf;
@@ -810,7 +848,9 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.keep_w = opt->store_w || opt->reuse_linearization;
     c.shared = c.vi && P->imu_shared_bias;
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
-    layout(c, opt->fixed_kf);
+    const int fg = (opt->free_gauge == 2 && !c.vi) ? 0 : opt->free_gauge;
+    c.gauge4 = fg == 2 ? opt->fixed_kf : -1;
+    layout(c, fg ? -1 : opt->fixed_kf);
 
     int status = BA_MAX_ITERATIONS;
     float tf[3], cf[3];
@@ -936,7 +976,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
         rep->final_sse = sse;
         rep->final_imu_sse = imu_sse;
         rep->final_prior_sse = prior_sse;
-        to_world(s, c.nkf, opt->fixed_kf, cf, tf);
+        to_world(s, c.nkf, opt->fixed_kf, cf, tf, !fg);
     }
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
@@ -995,6 +1035,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     const unsigned long k = static_cast<unsigned long>(P->num_kf);
     Ctx c;
     memset(&c, 0, sizeof(c));
+    c.gauge4 = -1;
     c.P = P;
     c.opt = o;
     c.nkf = P->num_kf;
@@ -1199,10 +1240,289 @@ void ldl_clean(int n, float thr, float *H, float *b, float *W, BaMargReport *rep
 }
 }  // namespace
 
+
+// ---- square-root prior (BaMargOptions.sqrt) ---------------------------------------------
+namespace {
+// R variable order: shared bias first, then the blocks of the information layout
+inline int sq_of_info(const BaPrior *pr, int i)
+{
+    if (!(pr->vi && pr->shared_bias)) return i;
+    const int nb = pr->num_kf * 9;
+    return i >= nb ? i - nb : i + 6;
+}
+inline int info_of_sq(const BaPrior *pr, int s)
+{
+    if (!(pr->vi && pr->shared_bias)) return s;
+    const int nb = pr->num_kf * 9;
+    return s < 6 ? nb + s : s - 6;
+}
+
+// Gauge map on the columns of A (rows x stride): per pose block i at column off + i * bsz
+// (rotation, then translation), A <- A G with G = [I 0; K I], K = sign [R_k c]x.
+void gauge_cols(float *A, int rows, int stride, int nblk, int bsz, int off, const float *Rs, const int *kf,
+                const float *cvec, int sign)
+{
+    for (int i = 0; i < nblk; i++) {
+        const float *R = Rs + 9 * kf[i];
+        real Rc[3];
+        for (int a = 0; a < 3; a++)
+            Rc[a] = real(R[3 * a]) * cvec[0] + real(R[3 * a + 1]) * cvec[1] + real(R[3 * a + 2]) * cvec[2];
+        if (sign < 0)
+            for (int a = 0; a < 3; a++) Rc[a] = -Rc[a];
+        const real K[9] = {real(0.0f), -Rc[2], Rc[1], Rc[2], real(0.0f), -Rc[0], -Rc[1], Rc[0], real(0.0f)};
+        const int ro = off + i * bsz, to = ro + 3;
+        for (int r = 0; r < rows; r++) {
+            float *h = A + r * stride;
+            const float t0 = h[to], t1 = h[to + 1], t2 = h[to + 2];
+            if (t0 == 0.0f && t1 == 0.0f && t2 == 0.0f) continue;
+            for (int b = 0; b < 3; b++)
+                h[ro + b] = to_f(real(h[ro + b]) + real(t0) * K[b] + real(t1) * K[3 + b] + real(t2) * K[6 + b]);
+        }
+    }
+}
+
+// Householder QR of the rows ri[prow..M) of A (row stride C) over columns [j0, j1), carrying
+// all columns up to C. Each column reflects only the rows with a nonzero entry in it (so the
+// triangular part of a stacked prior costs nothing) and takes the first of them as its pivot
+// row; a column with no nonzero entry consumes no row. pivcol[p] = column of pivot p.
+// Returns the next free pivot position.
+int qr_columns(float *A, int C, int M, int *ri, int prow, int j0, int j1, int *pivcol, int *L, float *v)
+{
+    for (int j = j0; j < j1 && prow < M; j++) {
+        int k = 0;
+        for (int p = prow; p < M; p++)
+            if (A[ri[p] * C + j] != 0.0f) L[k++] = p;
+        if (k == 0) continue;
+        if (L[0] != prow) {
+            const int t = ri[prow];
+            ri[prow] = ri[L[0]];
+            ri[L[0]] = t;
+            L[0] = prow;
+        }
+        if (k > 1) {
+            real n2 = 0.0f;
+            for (int q = 0; q < k; q++) {
+                const real a = A[ri[L[q]] * C + j];
+                n2 += a * a;
+            }
+            const float a0 = A[ri[prow] * C + j];
+            const real nrm = vsqrt(n2);
+            const real alpha = a0 > 0.0f ? -nrm : nrm;
+            const real v0 = real(a0) - alpha;
+            v[0] = to_f(v0);
+            for (int q = 1; q < k; q++) v[q] = A[ri[L[q]] * C + j];
+            const real vtv = n2 - real(a0) * a0 + v0 * v0;
+            const real beta = real(2.0f) / vtv;
+            for (int col = j + 1; col < C; col++) {
+                real sum = 0.0f;
+                for (int q = 0; q < k; q++) sum += real(v[q]) * A[ri[L[q]] * C + col];
+                if (to_f(sum) == 0.0f) continue;
+                sum = sum * beta;
+                for (int q = 0; q < k; q++) {
+                    float *a = A + ri[L[q]] * C + col;
+                    *a = to_f(real(*a) - sum * v[q]);
+                }
+            }
+            A[ri[prow] * C + j] = to_f(alpha);
+            for (int q = 1; q < k; q++) A[ri[L[q]] * C + j] = 0.0f;
+        }
+        pivcol[prow] = j;
+        prow++;
+    }
+    return prow;
+}
+}  // namespace
+
+// Information form of a square-root prior: H = R^T R, b = R^T r, c = r^T r + c0 (info order).
+static void prior_info_from_sqrt(BaPrior *pr)
+{
+    const int n = pr->dim;
+    int fs[VIO_PRIOR_MAX_DIM];  // first nonzero column of each row of R
+    for (int k = 0; k < n; k++) {
+        fs[k] = n;
+        for (int j = 0; j < n; j++)
+            if (pr->R[k * n + j] != 0.0f) {
+                fs[k] = j;
+                break;
+            }
+    }
+    real cc = pr->c0;
+    for (int k = 0; k < n; k++) cc += real(pr->r[k]) * pr->r[k];
+    pr->c = to_f(cc);
+    for (int i = 0; i < n; i++) {
+        const int ii = info_of_sq(pr, i);
+        real bi = 0.0f;
+        for (int k = 0; k < n; k++)
+            if (fs[k] <= i) bi += real(pr->R[k * n + i]) * pr->r[k];
+        pr->b[ii] = to_f(bi);
+        for (int j = i; j < n; j++) {
+            real h = 0.0f;
+            for (int k = 0; k < n; k++)
+                if (fs[k] <= i) h += real(pr->R[k * n + i]) * pr->R[k * n + j];
+            const int jj = info_of_sq(pr, j);
+            pr->H[ii * n + jj] = pr->H[jj * n + ii] = to_f(h);
+        }
+    }
+}
+
+namespace {
+// Square-root marginalization of kf_m (see BaMargOptions.sqrt). c.S / c.gs hold the vision
+// part (points hosted in kf_m eliminated) at the local state ls, cost_v its constant.
+int marg_sqrt(Ctx &c, BaState &ls, int kf_m, real cost_v, const BaState *s_in, BaPrior *out, VioArena *arena,
+              BaMargReport *rep, float vision_pivot)
+{
+    const BaProblem *P = c.P;
+    const int nv = c.nv, bs = c.vi ? (c.shared ? 9 : 15) : 6;
+    const float *R = &ls.R[0][0], *T = &ls.t[0][0];
+    const float *V = &ls.v[0][0], *BA = &ls.ba[0][0], *BG = &ls.bg[0][0];
+    const int m0 = c.pose_off[kf_m], b0 = c.shared ? c.b_off[0] : -1, nb = c.shared ? 6 : 0;
+    // QR column order: kf_m's block, the shared bias, the other variables in layout order
+    int perm[VIO_MAX_KF * 15 + 6];
+    for (int g = 0, q = bs + nb; g < nv; g++) {
+        if (g >= m0 && g < m0 + bs) perm[g] = g - m0;
+        else if (c.shared && g >= b0 && g < b0 + 6) perm[g] = bs + g - b0;
+        else perm[g] = q++;
+    }
+    const BaPrior *pr = c.prior;
+    const int np = pr ? pr->dim : 0;
+    const int M = np + nv + 2 * 15, C = nv + 1;
+    float *A = arena_array<float>(arena, M * C), *v = arena_array<float>(arena, M);
+    int *ri = arena_array<int>(arena, M), *pivcol = arena_array<int>(arena, M), *L = arena_array<int>(arena, M);
+    if (!A || !v || !ri || !pivcol || !L) return -2;
+    memset(A, 0, sizeof(float) * M * C);
+    int row = 0;
+    real c0 = 0.0f;
+    // 1. prior rows: r + R dx0 (world increments), columns mapped to the local variables (R G)
+    if (pr) {
+        prior_map(c);
+        prior_dx(c, R, T, V, BA, BG, c.pdx);
+        float *Rp = c.pH;
+        memcpy(Rp, pr->R, sizeof(float) * np * np);
+        gauge_cols(Rp, np, np, pr->num_kf, prior_block(pr), nb, R, pr->kf, c.cf, +1);
+        for (int s = 0; s < np; s++, row++) {
+            float *a = A + row * C;
+            real res = pr->r[s];
+            for (int t = 0; t < np; t++) {
+                const float rst = pr->R[s * np + t];
+                if (rst == 0.0f && Rp[s * np + t] == 0.0f) continue;
+                const int it = info_of_sq(pr, t);
+                res += real(rst) * c.pdx[it];
+                a[perm[c.pmap[it]]] = Rp[s * np + t];
+            }
+            a[nv] = to_f(res);
+        }
+        c0 += pr->c0;
+    }
+    // 2. vision rows: semi-definite Cholesky S = U^T U in place (upper triangle), pivots at or
+    //    below 1e-6 of the diagonal dropped (gauge and unobserved directions), r = U^-T g
+    {
+        float *S = c.S, *gs = c.gs;
+        int kept[VIO_MAX_KF * 15 + 6], nk = 0;
+        float rv[VIO_MAX_KF * 15 + 6];
+        real rr = 0.0f;
+        for (int j = 0; j < nv; j++) {
+            const float hjj = S[j * nv + j];
+            if (!(hjj > 0.0f)) continue;
+            real d = hjj;
+            for (int q = 0; q < nk; q++) {
+                const real u = S[kept[q] * nv + j];
+                d -= u * u;
+            }
+            if (!(to_f(d) > vision_pivot * hjj)) continue;
+            const real ujj = vsqrt(d), iu = real(1.0f) / ujj;
+            S[j * nv + j] = to_f(ujj);
+            for (int h = j + 1; h < nv; h++) {
+                real x = S[j * nv + h];
+                for (int q = 0; q < nk; q++) x -= real(S[kept[q] * nv + j]) * S[kept[q] * nv + h];
+                S[j * nv + h] = to_f(x * iu);
+            }
+            real x = gs[j];
+            for (int q = 0; q < nk; q++) x -= real(S[kept[q] * nv + j]) * rv[kept[q]];
+            rv[j] = to_f(x * iu);
+            rr += real(rv[j]) * rv[j];
+            kept[nk++] = j;
+        }
+        for (int q = 0; q < nk; q++, row++) {
+            const int j = kept[q];
+            float *a = A + row * C;
+            for (int h = j; h < nv; h++) a[perm[h]] = S[j * nv + h];
+            a[nv] = rv[j];
+        }
+        rep->vision_rows = nk;
+        c0 += cost_v - rr;
+    }
+    // 3. whitened rows of the IMU factors touching kf_m
+    if (c.vi) {
+        PhaseScope ps(VIO_PHASE_BA_IMU);
+        const int nr = imu_rows(c);
+        for (int f = 0; f < P->num_imu; f++) {
+            const ImuFactor &F = P->imu[f];
+            const int ki = F.kf_i, kj = F.kf_j;
+            if (ki != kf_m && kj != kf_m) continue;
+            const imu::KfState<float> si = {R + 9 * ki, T + 3 * ki, V + 3 * ki, BA + 3 * ki, BG + 3 * ki};
+            const imu::KfState<float> sj = {R + 9 * kj, T + 3 * kj, V + 3 * kj, BA + 3 * kj, BG + 3 * kj};
+            real r[15], J[15 * 30];
+            imu::factor_eval<real>(F.pre, si, sj, P->R_bc, P->p_bc, P->gravity, r, J);
+            for (int i = 0; i < nr; i++, row++) {
+                float *a = A + row * C;
+                for (int k = 0; k < 30; k++) {
+                    const int g = imu_col(c, ki, kj, k);
+                    if (g < 0) continue;
+                    a[perm[g]] = to_f(real(a[perm[g]]) + J[30 * i + k]);
+                }
+                a[nv] = to_f(r[i]);
+            }
+        }
+    }
+    // 4. QR: kf_m's columns first (their rows are dropped: those residuals are absorbed by
+    //    kf_m's states), then the kept columns
+    for (int p = 0; p < row; p++) ri[p] = p;
+    const int pm = qr_columns(A, C, row, ri, 0, 0, bs, pivcol, L, v);
+    const int pe = qr_columns(A, C, row, ri, pm, bs, nv, pivcol, L, v);
+    const int n = nv - bs;
+    out->dim = n;
+    memset(out->R, 0, sizeof(float) * n * n);
+    memset(out->r, 0, sizeof(float) * n);
+    for (int p = pm; p < pe; p++) {
+        const int j = pivcol[p] - bs;
+        const float *src = A + ri[p] * C;
+        for (int col = j; col < n; col++) out->R[j * n + col] = src[bs + col];
+        out->r[j] = src[nv];
+    }
+    for (int p = pe; p < row; p++) {
+        const real e = A[ri[p] * C + nv];
+        c0 += e * e;
+    }
+    rep->dim = n;
+    rep->rank = pe - pm;
+    // keyframes and linearization point (world), world-frame increments (R G^-1)
+    out->num_kf = 0;
+    out->vi = c.vi ? 1 : 0;
+    out->shared_bias = c.shared ? 1 : 0;
+    for (int k = 0; k < c.nkf; k++) {
+        if (k == kf_m) continue;
+        const int i = out->num_kf++;
+        out->kf[i] = k;
+        memcpy(out->R_lin[i], s_in->R[k], sizeof(float) * 9);
+        memcpy(out->t_lin[i], s_in->t[k], sizeof(float) * 3);
+        memcpy(out->v_lin[i], s_in->v[k], sizeof(float) * 3);
+        memcpy(out->ba_lin[i], s_in->ba[k], sizeof(float) * 3);
+        memcpy(out->bg_lin[i], s_in->bg[k], sizeof(float) * 3);
+    }
+    gauge_cols(out->R, n, n, out->num_kf, bs, nb, R, out->kf, c.cf, -1);
+    out->c0 = to_f(c0);
+    out->has_sqrt = 1;
+    prior_info_from_sqrt(out);
+    return 0;
+}
+}  // namespace
+
 extern "C" void ba_marg_default_options(BaMargOptions *o)
 {
     o->clean = 0;
     o->eig_threshold = 1e-6f;
+    o->sqrt = 0;
+    o->vision_pivot = 1e-6f;
 }
 
 extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaOptions *opt_in, int kf_m,
@@ -1217,6 +1537,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
     o.store_w = 0;
     o.vi_dense = 1;     // per keyframe [pose, v, b] = prior layout
     if (!validate(P, s_in, &o)) return rep->status = -1;
+    if (mo->sqrt && P->prior && P->prior->num_kf > 0 && !P->prior->has_sqrt) return rep->status = -1;
     const size_t mark = vio_arena_mark(arena);
     const size_t peak_before = arena->peak;
     arena->peak = arena->used;
@@ -1224,6 +1545,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
 
     Ctx c;
     memset(&c, 0, sizeof(c));
+    c.gauge4 = -1;
     c.P = P;
     c.opt = &o;
     c.nkf = P->num_kf;
@@ -1275,6 +1597,9 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             kern::schur_rank1(n, c.pose_off[h], c.vt, c.wh, c.wt, to_f(inv), bp, nv, c.S, c.gs);
             cost -= real(bp) * bp * inv;
         }
+        if (mo->sqrt) {
+            status = marg_sqrt(c, ls, kf_m, cost, s_in, out, arena, rep, mo->vision_pivot);
+        } else {  // information form
         if (c.vi) imu_accumulate(c, c.S, R, T, &ls.v[0][0], &ls.ba[0][0], &ls.bg[0][0], kf_m, &cost);
         if (c.prior) {
             prior_map(c);
@@ -1348,6 +1673,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             out->c = to_f(cost);
             // keyframes and linearization point (world frame)
             out->num_kf = 0;
+            out->has_sqrt = 0;
             out->vi = c.vi ? 1 : 0;
             out->shared_bias = c.shared ? 1 : 0;
             for (int k = 0; k < c.nkf; k++) {
@@ -1426,6 +1752,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
                 }
             }
         }
+        }  // information form
     }
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
@@ -1438,6 +1765,39 @@ extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr
 {
     if (!pr || pr->num_kf == 0 || !pr->vi || !pr->shared_bias || !(dt > 0.0f)) return;
     PhaseScope ps(VIO_PHASE_MARGINALIZE);
+    if (pr->has_sqrt) {
+        // R order has the bias first: only rows 0..5 involve it. Rows [R_b. | r_b] with
+        // b = b' - S u, plus u ~ N(0, I):  [-R_bb S, R_b., r_b; I, 0, 0], QR over u then b'.
+        const int n = pr->dim, C = 6 + n + 1;
+        const real sa = vsqrt(real(acc_w) * acc_w * dt), sg = vsqrt(real(gyr_w) * gyr_w * dt);
+        float B[12 * (6 + VIO_PRIOR_MAX_DIM + 1)], v[12];
+        int ri[12], pivcol[12], L[12];
+        memset(B, 0, sizeof(float) * 12 * C);
+        for (int a = 0; a < 6; a++) {
+            float *row = B + a * C;
+            for (int k = 0; k < 6; k++) row[k] = to_f(-real(pr->R[a * n + k]) * (k < 3 ? sa : sg));
+            for (int k = 0; k < n; k++) row[6 + k] = pr->R[a * n + k];
+            row[6 + n] = pr->r[a];
+            B[(6 + a) * C + a] = 1.0f;
+        }
+        for (int p = 0; p < 12; p++) ri[p] = p;
+        const int pu = qr_columns(B, C, 12, ri, 0, 0, 6, pivcol, L, v);
+        const int pe = qr_columns(B, C, 12, ri, pu, 6, 12, pivcol, L, v);
+        for (int a = 0; a < 6; a++) {
+            for (int k = 0; k < n; k++) pr->R[a * n + k] = 0.0f;
+            pr->r[a] = 0.0f;
+        }
+        for (int p = pu; p < pe; p++) {
+            const int j = pivcol[p] - 6;
+            for (int k = j; k < n; k++) pr->R[j * n + k] = B[ri[p] * C + 6 + k];
+            pr->r[j] = B[ri[p] * C + 6 + n];
+        }
+        real c0 = pr->c0;
+        for (int p = pe; p < 12; p++) c0 += real(B[ri[p] * C + 6 + n]) * B[ri[p] * C + 6 + n];
+        pr->c0 = to_f(c0);
+        prior_info_from_sqrt(pr);
+        return;
+    }
     const int n = pr->dim, o = n - 6;
     // Exact update for b_new = b_old + w, w ~ N(0, Q), Q = diag(acc_w^2 dt, gyr_w^2 dt):
     //   M = (E^T H E + Q^-1)^-1 = S (I + S H_bb S)^-1 S,  S = Q^1/2

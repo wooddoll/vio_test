@@ -58,9 +58,11 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] float32 정보 형태 prior는 실데이터에서 부정치가 됨(raw는 MH_01 57 s 발산) → 고유값 정리(18.7M/회) 필수. LDLᵀ pivot 클램프(`clean = 2`, 0.97M)는 bias 정보를 잃어 기본값 불가
 - 평가 방식(2026-12-03): 전체 11개 대신 경향별 대표 4개 빠른 셋(`scripts/run_core_set.sh quick`, MH_01 / V1_02 / MH_04 / V2_03, 약 4분). 전체는 꼭 필요할 때만
 - [x] double prior 기준선(`VINS_CORE_PRIOR=vins`: VINS double 소거 → 매 solve `BaPrior` 변환, 초기화 prior handoff 포함): MH_01 +15% → −2%, MH_04 발산/+10~21% → −24%. **prior 정밀도가 주원인** 확인. V1_02 +36%와 V2_03 발산은 그대로(다른 원인)
-- [ ] **다음 1: float32 square-root(QR) prior** (정보 형태 κ² 손실 제거, 고유값 정리 18.7M/회 제거). 빠른 셋에서 double prior 기준선과 비교
-- [ ] 다음 2: V1_02 격차/V2_03 발산 — 4-DoF gauge, preintegration 선형화 bias, 점 300 상한 확인
-- [ ] 다음 3: 4-DoF gauge, 공유 bias random walk 크기(VINS 환산 acc_w·√dt ≈ 7e-5로 매우 작음)
+- [x] **float32 square-root(QR) prior**(`BaMargOptions.sqrt`): PSD 구조적 보장, 소거 0.56M/회(고유값 정리 18.7M의 1/33). KF0 6-DoF 고정에서는 고유값 정리보다 나빴음(MH_01 +105%) → free gauge와 함께 써야 함. prior 상수는 매 소거 뒤 버림(`VINS_CORE_KEEP_CONST=0`, float32 cost 해상도)
+- [x] **free gauge**(`BaOptions.free_gauge = 1`, KF 고정 없음, VINS가 KF0 yaw/위치 재정합): 11개 전체에서 V1_02 +46% → ±1%, V1_03/V2_01/V2_03 발산 제거. clean_fg 발산 0, 9/11이 +10% 이내(MH_02 +16%, V2_02 +95%). sqrt_fg 8/11 +13% 이내, V2_02 1회 발산 (`reports/E3.md`)
+- [ ] 4-DoF gauge(`free_gauge = 2`, 기준 KF의 yaw + 위치 증분에 강한 penalty): 실데이터 빠른 셋 비교. 합성 시뮬레이션은 첫 윈도우를 참값에서 시작해 KF 고정이 참값 roll/pitch를 주입하므로 gauge 비교에 쓸 수 없음 → 초기 prior(roll/pitch, ba) 추가 후 재비교
+- [ ] 남은 격차: MH_02(+16~26%), V2_02(clean_fg +95%, sqrt_fg 발산). 반복 실행으로 실행 변동과 구분한 뒤 원인 조사(공유 bias random walk 크기 VINS 환산 7e-5, preintegration 선형화 bias, 점 300 상한)
+- [ ] sqrt vs 고유값 정리 최종 선택: 정확도는 clean_fg가 약간 우세, 비용은 sqrt가 33배 저렴. 반복 실행 2~3회로 판단
 - [ ] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정
 - [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)

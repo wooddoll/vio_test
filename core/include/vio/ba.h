@@ -49,6 +49,16 @@ typedef struct BaPrior {
     float H[VIO_PRIOR_MAX_DIM * VIO_PRIOR_MAX_DIM]; /* dim x dim, full symmetric, row stride dim */
     float b[VIO_PRIOR_MAX_DIM];
     float c;
+    /* Square-root form (BaMargOptions.sqrt, E3 step 5): sse = |r + R dx|^2 + c0, kept next to
+     * the information form the solver uses (H = R^T R, b = R^T r, c = r^T r + c0, recomputed
+     * from R after every update, so its rounding does not accumulate). R is upper triangular
+     * up to the 6x6 pose blocks (the world-frame gauge map mixes rotation and translation
+     * columns of a block). Variable order of R: the shared bias first (so the bias random walk
+     * only touches the first 6 rows), then the blocks as in H. */
+    int has_sqrt;
+    float c0;
+    float R[VIO_PRIOR_MAX_DIM * VIO_PRIOR_MAX_DIM]; /* dim x dim, row stride dim */
+    float r[VIO_PRIOR_MAX_DIM];
 } BaPrior;
 
 typedef struct BaProblem {
@@ -119,6 +129,17 @@ typedef struct BaOptions {
                                   envelope (the velocity / bias chain is block-tridiagonal);
                                   1 = per-keyframe interleaved layout with dense LDL^T
                                   (comparison). Same solution up to rounding */
+    int free_gauge;            /* 1: no keyframe pose is held fixed; fixed_kf only sets the local
+                                  origin (float32 coordinates). For a visual-inertial window with a
+                                  prior: the remaining null space (yaw, position) is taken by the LM
+                                  damping, and the prior keeps the oldest keyframe's observable
+                                  roll / pitch free instead of conditioning on them (VINS
+                                  behaviour). 2: 4-DoF gauge: fixed_kf's position and yaw (about
+                                  P->gravity) are held by a stiff penalty on their increments (1e4 x
+                                  the block's largest diagonal), its roll / pitch stay free; the
+                                  window does not drift along the null space. Needs a
+                                  visual-inertial problem (else treated as 0).
+                                  ba_estimate_ops ignores it (counts a fixed pose) */
     unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
                                   iteration is not started if it could exceed it. 0 = off */
 } BaOptions;
@@ -185,6 +206,17 @@ typedef struct BaMargOptions {
                            2: LDL^T of the Jacobi-scaled H, pivots <= eig_threshold are
                            dropped (positive semi-definite at ~1/30 of the cost of 1) */
     float eig_threshold;/* relative (1e-6); clean = 2: on the unit-diagonal pivots */
+    int sqrt;           /* 1: square-root marginalization (needs a prior with has_sqrt, or none):
+                           the prior rows R, the whitened IMU rows and the rows of the vision
+                           part (Cholesky of its Schur complement over the poses, formed once
+                           per marginalization) are stacked and triangularized by Householder
+                           QR with kf_m's variables first; R^T R is never accumulated, so
+                           the result stays positive semi-definite without cleaning. clean is
+                           ignored */
+    float vision_pivot; /* sqrt: vision Cholesky pivots <= this times their diagonal are dropped
+                           (1e-6). The vision part alone has no information on the gauge and the
+                           scale; rounding there leaves positive pivots that would accumulate as
+                           false information */
 } BaMargOptions;
 typedef struct BaMargReport {
     int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite */
@@ -194,6 +226,7 @@ typedef struct BaMargReport {
     float lambda_max, lambda_min;  /* eigenvalues / pivots before cleaning (clean = 1 / 2) */
     int regularized;     /* 0, or 1 / 2: H_mm was singular and got a ridge of 1e-7 / 1e-5 of
                             its largest diagonal (partially constrained keyframe) */
+    int vision_rows;     /* sqrt: rows of the vision part (kept Cholesky pivots) */
     size_t arena_used_peak;
 } BaMargReport;
 void ba_marg_default_options(BaMargOptions *o);
@@ -201,7 +234,8 @@ int ba_marginalize(const BaProblem *problem, const BaState *state, const BaOptio
                    const BaMargOptions *marg_options, BaPrior *out, VioArena *arena, BaMargReport *report);
 
 /* Shared-bias prior: bias random walk over dt seconds (sigma^2 = acc_w^2 dt, gyr_w^2 dt) is
- * added to the bias covariance of the prior (exact in information form, rank-6 update).
+ * added to the bias covariance of the prior (exact in information form, rank-6 update; with
+ * has_sqrt: b = b' - S u, S = Q^1/2, u ~ N(0, I) eliminated by QR of the first 6 rows of R).
  * Call when the window slides by dt. */
 void ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w);
 

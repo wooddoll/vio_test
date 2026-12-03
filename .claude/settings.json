@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git fetch)",
+      "Bash(git fetch *)",
+      "Bash(dumpe2fs *)",
+      "Bash(readelf *)"
+    ]
+  }
+}
