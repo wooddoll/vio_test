@@ -43,11 +43,11 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
   - OpenVINS는 `histogram_method: NONE / HISTOGRAM / CLAHE` 옵션이 있고, 기본값은 HISTOGRAM.
   - Basalt는 평활화 없이 패치를 평균 밝기로 정규화해서 추적.
   - CLAHE는 타일별 매핑이 프레임마다 바뀌어 KLT의 밝기 불변 가정을 깰 수 있다. 전체 이미지를 두 번 읽어야 해서, on-chip 제약에서 이미지 접근 비용이 매 프레임 추가된다.
-- **1단계 (블랙박스, E0 직후):** OpenVINS mono로 `NONE` / `HISTOGRAM` / `CLAHE` 비교.
+- [x] **1단계 (블랙박스, E0 직후):** OpenVINS mono로 `NONE` / `HISTOGRAM` / `CLAHE` 비교. → `reports/X_clahe.md`: 정규화 없음은 기하평균 1.30배 나쁨(V1_03에서 7배), CLAHE ≈ 전역 평활화(0.98배). 특징점 수는 블랙박스 로그에 없어서 2단계에서 측정. E4 기본값은 전역 정규화로 시작
   - 시퀀스: EuRoC MH_04, MH_05, V1_03, V2_03(어둡거나 빠른 구간) + UZH-FPV 3개.
   - 지표: ATE, 추적 특징점 수, 실패/재초기화 여부.
   - 실행마다 결과가 흔들리므로 조건당 2~3회 반복한다.
-- **2단계 (E4, 자체 frontend):** 아래 네 가지를 비교한다.
+- **2단계 (E4, 자체 frontend):** 아래 네 가지와 기준선(전역 평활화)을 비교한다.
   - 원본
   - CLAHE 매 프레임
   - CLAHE는 키프레임 검출에만 적용

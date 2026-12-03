@@ -1,0 +1,1 @@
+histogram_method:=CLAHE --start-offset 14
