@@ -1,29 +1,29 @@
 # 개발 고려사항 (`considerations.md`)
 
-작성: 2026-12-03
+작성: 2026-12-03 (E2 완료 후 갱신)
 
 이 저장소는 추후 이식 전에 사용할 **알고리즘 베이스라인 검증**이 목적이다.
-현재 단계(E2~E7)에서 알고리즘 설계·예산 검증 시 추가로 고려할 사항을 정리한다.
+E2에서 결론이 난 항목은 정리하고, **E3(IMU + Marginalization) ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
 
 ---
 
-## 1. 최악 케이스(max) 제어와 반복 예산 (E2~E3)
-- E1 실측에서 주요 세트 연산량은 p50 `7.7M` / p90 `22M` / max `60M` ops(약 8배 꼬리)다. 실시간 시스템 예산은 평균이 아니라 p90/max로 잡아야 한다.
-- **수락 step 상한**뿐 아니라 **거부 포함 총 시도(attempt) 상한**을 명시적으로 두고(예: 수락 4~8회, 총 시도 8~16회), warm start 환경에서 상한 도달 시의 ATE/SSE 영향을 평가한다.
+## 1. E2 이후 남은 확인 항목 (E3 파이프라인에서 검증)
+- **연속 프레임 warm start + `max_ops` 조기 종료:** E2는 VINS warm start 덤프 기준이었다. E3 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다.
+- **Huber 최종 채택 여부:** E2에서 클램프 감소(주요 597→531, 비정상 2850→2153)는 확인했으나 vision-only라 ATE 이득은 미측정. E3 궤적 기준으로 채택 여부를 확정한다.
+- **거부 step 재사용 / `#69` 예외:** `model_stop=1` 이후 거부 비율이 14~19%로 줄어 재사용 평균 절감은 5~6.5%(p99 18~20%)에 그치므로 꼬리 개선 후보로 보류한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
 
-## 2. 거부된 LM step에서의 재계산 제거 (E2)
-- E1 주요 세트 기준 LM 반복 p50 9회 중 수락은 4회(절반 이상 거부)였으나, 현재는 거부 시에도 축소 시스템을 처음부터 다시 만든다.
-- 감쇠 전 `H_cc`, `W`, `H_pp`를 유지하면 거부된 step에서는 `obs_linearize`와 `point_accumulate`를 생략하고 `mu`만 바꿔 Schur 소거 + `LDLᵀ`만 재실행할 수 있다.
-- Huber(IRLS)를 도입하더라도 가중치는 step이 **수락**될 때만 갱신되므로 거부 step 재사용은 그대로 유효하다.
-- `store_w=1`(arena 최대 ~66 KB) + 감쇠 전 `H_cc`(최대 ~15 KB) 조합이 메모리 예산 내에서 허용된다면, `W` 재계산 대비 연산 절감 폭이 E1의 13%보다 훨씬 커진다.
+## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
+- **IMU preintegration:** 200 Hz 적분(`dt = 0.005 s`)에서 위치·속도 누적과 공분산/bias Jacobian 전파의 float32 드리프트를 double 기준과 비교해 확인한다.
+- **Marginalization prior (고유값 절단 & 대칭성):** `H_marg`에서 작은 고유값을 잘라 `J_prior`/`e_prior`를 만들 때, float32에서 condition number가 커지면 null-space(yaw, 위치)에 가짜 정보가 새어 들어가거나 비양정이 될 수 있다. float32 기준의 고유값 절단 임계값과 대칭 강제 정책을 검증한다.
 
-## 3. Robust loss와 역깊이 하한(active set) 상호작용 (E2)
-- E1 예외 케이스(`indoor_forward_7 #69`, 역깊이 하한 고정 56점)처럼 하한에 걸린 점이 많을 때 LM 모델 예측과 실제 감소가 어긋나는 현상을 확인한다.
-- Huber loss 적용 시 "깨끗하지 않음" 세트 154개에서 outlier 억제와 카메라 뒤 점 방지가 동시에 안정적으로 동작하는지 검증한다.
+## 3. 원점 시프트와 Marginalization prior의 정합 (E3)
+- E1에서 원거리 `|t|` 정밀도 손실을 막기 위해 고정 KF 기준 좌표 이동을 도입했다.
+- E3에서는 prior 선형화 지점(FEJ)과 IMU 중력 방향이 걸리므로, 매 solve마다 임의의 회전 변환을 하면 prior와 중력 벡터도 함께 변환해야 한다. **회전은 유지하고 평행이동만** 기준 KF로 원점 시프트하는 방식이 안전하며, prior와의 정합을 단위 테스트로 검증한다.
 
-## 4. 연산량 계측(`opcount`) 해석 시 주의점 (E2~E5)
-- 현재 `opcount`는 산술 연산(mul/add/div/sqrt)만 센다.
-- `gather()`와 `schur_rank1()`의 비연속 메모리 접근(scatter)은 산술 연산 대비 실제 비용이 크므로, 구조 비교(W 재계산 vs W 저장 vs 블록 단위 갱신) 시 필요하면 메모리 접근량 또는 scatter 횟수를 보조 지표로 함께 본다.
+## 4. 축소 시스템 크기 증가(60×60 → ~165×165)와 구조 활용 (E3)
+- 11 KF × 15상태(pose 6 + v 3 + bias 6) = **165차원**이 되면 dense `LDLᵀ` 연산은 $(165/60)^3 \approx 20$배, 행렬 크기는 `14 KB → 109 KB`로 급증한다.
+- 속도·bias(99차원)는 비전 관측에 직접 연결되지 않고 인접 KF 간 IMU factor(block-tridiagonal)에만 연결된다.
+- dense 165×165 `LDLᵀ`로 둘지, **v/bias를 먼저 소거하거나 block-sparse 구조를 활용할지**를 연산량(`opcount`)과 arena 메모리 기준으로 비교해 결정한다.
 
 ## 5. Relocalization / Loop Closure의 Orientation 필터링 (E7)
 - binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 P3P/EPnP RANSAC 반복이 급증할 수 있다.
