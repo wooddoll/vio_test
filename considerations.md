@@ -1,9 +1,9 @@
 # 개발 고려사항 (`considerations.md`)
 
-작성: 2026-12-03 (E2 완료 후 갱신)
+작성: 2026-12-03 (E4 착수 전 갱신)
 
 이 저장소는 추후 이식 전에 사용할 **알고리즘 베이스라인 검증**이 목적이다.
-E2에서 결론이 난 항목은 정리하고, **E3(IMU + Marginalization) ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
+E2~E3(1~2단계)에서 확인된 사항을 반영하고, **E3 잔여 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
 
 ---
 
@@ -13,19 +13,27 @@ E2에서 결론이 난 항목은 정리하고, **E3(IMU + Marginalization) ~ E7*
 - **`reuse_linearization` 기본값 및 `#69` 예외:** 거부 step 선형화 재사용(`reuse_linearization`)은 E2에서 구현·검증 완료(평균 −16~20%, 최악 −27~34%, arena `27 → 80 KB`). 기본값 활성화 여부는 E6(통합 메모리 예산)에서 결정한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
 
 ## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
-- **IMU preintegration:** 200 Hz 적분(`dt = 0.005 s`)에서 위치·속도 누적과 공분산/bias Jacobian 전파의 float32 드리프트를 double 기준과 비교해 확인한다.
+- **IMU preintegration & bias random walk:** 200 Hz 1 s 적분 자체는 float32/double 차가 작음을 확인(`0beab4c`: `dR 2.4e-7`, `dv 4.3e-6`, `dp 4e-7`). 반면 데이터시트급 작은 bias random walk(`gyr_w = 2e-6`)는 bias 정보($\sim 10^{12}$)가 preintegration 정보를 덮어 수렴을 깨므로, **윈도우 공유 bias(`nv 159 → 99`)** 또는 상대 bias 매개화를 실데이터에서 비교해 확정한다.
 - **Marginalization prior (고유값 절단 & 대칭성):** `H_marg`에서 작은 고유값을 잘라 `J_prior`/`e_prior`를 만들 때, float32에서 condition number가 커지면 null-space(yaw, 위치)에 가짜 정보가 새어 들어가거나 비양정이 될 수 있다. float32 기준의 고유값 절단 임계값과 대칭 강제 정책을 검증한다.
 
 ## 3. 원점 시프트와 Marginalization prior의 정합 (E3)
-- E1에서 원거리 `|t|` 정밀도 손실을 막기 위해 고정 KF 기준 좌표 이동을 도입했다.
-- E3에서는 prior 선형화 지점(FEJ)과 IMU 중력 방향이 걸리므로, 매 solve마다 임의의 회전 변환을 하면 prior와 중력 벡터도 함께 변환해야 한다. **회전은 유지하고 평행이동만** 기준 KF로 원점 시프트하는 방식이 안전하며, prior와의 정합을 단위 테스트로 검증한다.
+- 평행이동 전용 `to_local`(회전·속도·중력 방향 유지)은 `0beab4c`에서 반영 완료.
+- 3단계 FEJ prior 도입 시 **prior의 pose 선형화점도 같은 평행이동 `c_f`로 함께 이동**시켜야 잔차·Jacobian이 일치하므로, prior 정합 단위 테스트를 반드시 추가한다.
 
 ## 4. 축소 시스템 크기 증가(60×60 → ~165×165)와 구조 활용 (E3)
-- 11 KF × 15상태(pose 6 + v 3 + bias 6) = **165차원**이 되면 dense `LDLᵀ` 연산은 $(165/60)^3 \approx 20$배, 행렬 크기는 `14 KB → 109 KB`로 급증한다.
-- 속도·bias(99차원)는 비전 관측에 직접 연결되지 않고 인접 KF 간 IMU factor(block-tridiagonal)에만 연결된다.
-- dense 165×165 `LDLᵀ`로 둘지, **v/bias를 먼저 소거하거나 block-sparse 구조를 활용할지**를 연산량(`opcount`)과 arena 메모리 기준으로 비교해 결정한다.
+- 11 KF × 15상태(pose 6 + v 3 + bias 6) = **165차원**(고정 KF 제외 159)이 되면 dense `LDLᵀ` 연산이 VI BA의 ~55%를 차지하고 행렬 크기도 `101 KB`(reuse 시 `202 KB`)로 급증한다.
+- 윈도우 공유 bias(`nv = 99`, `S` 39 KB, `LDLᵀ` 약 1/4) 채택 여부와 함께, **v/bias 선소거 또는 block-tridiagonal 구조 활용**을 연산량(`opcount`)과 arena 메모리 기준으로 비교해 결정한다.
 
-## 5. Relocalization / Loop Closure의 Orientation 필터링 (E7)
+## 5. 매 frame 경로 + 키프레임 분리 (E4)
+- **왜곡 모델을 포함한 자이로 KLT 초기값:** 회전 homography `K·R·K⁻¹`은 정규화 평면 기준이다. 광각/어안 카메라(UZH-FPV KB4, EuRoC radtan)에서는 픽셀을 그대로 변환하면 가장자리 오차가 크므로, **`unproject → R 적용(깊이가 있으면 예측 pose 재투영) → project`(왜곡 포함)** 경로로 초기 위치를 예측해야 한다.
+- **KLT outlier 제거 비용 (Forward-Backward vs 자이로 보상 2-point RANSAC):** Forward-Backward KLT는 추적 비용과 이미지 접근량을 2배로 늘린다. 자이로 회전 `R`을 알고 있을 때 회전 보상 기반 **2-point RANSAC(또는 pose-only 재투영 검정)**으로 FB 검증을 대체할 수 있는지 정확도·연산량·이미지 접근량 기준으로 비교한다.
+- **Depth filter vs KLT 트랙 삼각측량:** E4는 매 프레임 KLT로 특징점을 추적한다. 별도 epipolar 패치 탐색을 수행하는 SVO식 depth filter가 **KLT 트랙 관측을 그대로 쓰는 경량 depth filter 또는 다중 뷰 삼각측량** 대비 정확도·수렴 속도·이미지 접근량에서 실제 이득이 있는지 비교한다. 어떤 방식을 쓰든 순수 회전·정지·저시차 구간에서는 seed 갱신을 보류해 깊이 오염을 막는다.
+- **전처리 2단계 (지연 LUT vs 패치 정규화) & 급변 조명 대응:** `X_clahe` 1단계 권고(1패스 지연 LUT, 4×4 subsample + EMA 0.5)를 기본선으로 두고, 2단계에서 패치 정규화(평균/affine)가 전역 LUT 패스를 대체할 수 있는지 확인한다. 아울러 조명 전환·AE 점프 시 지연 LUT가 깨지지 않도록 히스토그램 평균 급변 기반 LUT 리셋 규칙을 검증한다.
+- **특징점 공간 분포 & 검출기(FAST vs GFTT):** 키프레임 검출 시 격자 버킷팅과 최소 거리 마스크로 특징점 쏠림을 방지하고, 검출 비용 차이가 큰 FAST와 GFTT의 추적 길이·ATE 차이를 비교한다.
+- **Pose-only GN 강건성 및 비동기 BA 대비 인터페이스:** 매 프레임 pose-only GN은 랜드마크가 고정이므로 Huber loss와 outlier 제거가 필수이며, 특징점이 급감한 구간에서도 IMU 예측 prior에 안정적으로 의존하도록 가중치를 맞춘다. 또한 추후 비동기 키프레임 BA를 대비해 "최신 BA 완료 키프레임 상태 + 이후 IMU preintegration"을 기준으로 동작하도록 인터페이스를 분리해 둔다.
+- **키프레임 정책 및 정지/초기화 판정:** 시차·추적 점 수·시간 간격에 따른 키프레임 비율과 백엔드 호출 빈도·ATE 트레이드오프를 측정한다. 정지 구간에서 불필요한 키프레임과 드리프트가 쌓이지 않도록 정지 판정(ZUPT 연계)을 두고, E0 OpenVINS `MH_04` 사례처럼 시작 직후 흔들림 구간에서 정적 초기화가 오작동하지 않도록 IMU 분산 기반 정지 판정과 동적 초기화 전환 조건을 명확히 한다.
+
+## 6. Relocalization / Loop Closure의 Orientation 필터링 (E7)
 - binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 P3P/EPnP RANSAC 반복이 급증할 수 있다.
 - 키프레임 특징점에 방향각(`uint8_t`, 1 B/점)을 함께 저장해 **orientation histogram(예: 30-bin, 상위 3개 bin 유지)**으로 사전 필터링했을 때의 **RANSAC 반복 수·재위치 성공률·오검출률** 차이를 ablation으로 확인한다.
 - 효과가 확실하면 이식 대상 descriptor 추출기에도 방향각 출력을 요구사항으로 반영한다.
