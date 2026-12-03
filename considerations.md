@@ -8,9 +8,9 @@ E2에서 결론이 난 항목은 정리하고, **E3(IMU + Marginalization) ~ E7*
 ---
 
 ## 1. E2 이후 남은 확인 항목 (E3 파이프라인에서 검증)
-- **연속 프레임 warm start + `max_ops` 조기 종료:** E2는 VINS warm start 덤프 기준이었다. E3 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다.
+- **연속 프레임 warm start + `max_ops` 조기 종료 + 초기 radius 이어받기:** E2는 VINS warm start 덤프 기준이었다. E3 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다. 또한 `MH_02 #72`처럼 초기 radius `1e4`가 커서 초반 step이 연속 거부되는 경우를 줄이기 위해 이전 윈도우의 마지막 radius를 이어받는 방식도 함께 검증한다.
 - **Huber 최종 채택 여부:** E2에서 클램프 감소(주요 597→531, 비정상 2850→2153)는 확인했으나 vision-only라 ATE 이득은 미측정. E3 궤적 기준으로 채택 여부를 확정한다.
-- **거부 step 재사용 / `#69` 예외:** `model_stop=1` 이후 거부 비율이 14~19%로 줄어 재사용 평균 절감은 5~6.5%(p99 18~20%)에 그치므로 꼬리 개선 후보로 보류한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
+- **`reuse_linearization` 기본값 및 `#69` 예외:** 거부 step 선형화 재사용(`reuse_linearization`)은 E2에서 구현·검증 완료(평균 −16~20%, 최악 −27~34%, arena `27 → 80 KB`). 기본값 활성화 여부는 E6(통합 메모리 예산)에서 결정한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
 
 ## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
 - **IMU preintegration:** 200 Hz 적분(`dt = 0.005 s`)에서 위치·속도 누적과 공분산/bias Jacobian 전파의 float32 드리프트를 double 기준과 비교해 확인한다.
