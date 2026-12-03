@@ -181,15 +181,19 @@ void ba_estimate_ops(const BaProblem *problem, const BaOptions *options, BaOpEst
  * vision_weight are those of options / problem. Shared bias: kept (not marginalized). */
 typedef struct BaMargOptions {
     int clean;          /* 0: keep H as computed; 1: eigen-decompose and drop eigenvalues
-                           <= eig_threshold * lambda_max (and negative ones), VINS-style */
-    float eig_threshold;/* relative (1e-6) */
+                           <= eig_threshold * lambda_max (and negative ones), VINS-style;
+                           2: LDL^T of the Jacobi-scaled H, pivots <= eig_threshold are
+                           dropped (positive semi-definite at ~1/30 of the cost of 1) */
+    float eig_threshold;/* relative (1e-6); clean = 2: on the unit-diagonal pivots */
 } BaMargOptions;
 typedef struct BaMargReport {
     int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite */
     int dim;             /* prior dimension */
-    int rank;            /* kept eigenvalues (clean = 1), else dim */
-    int negative;        /* eigenvalues < 0 before cleaning (clean = 1) */
-    float lambda_max, lambda_min;  /* before cleaning (clean = 1) */
+    int rank;            /* kept eigenvalues / pivots (clean = 1 / 2), else dim */
+    int negative;        /* eigenvalues / pivots < 0 before cleaning (clean = 1 / 2) */
+    float lambda_max, lambda_min;  /* eigenvalues / pivots before cleaning (clean = 1 / 2) */
+    int regularized;     /* 0, or 1 / 2: H_mm was singular and got a ridge of 1e-7 / 1e-5 of
+                            its largest diagonal (partially constrained keyframe) */
     size_t arena_used_peak;
 } BaMargReport;
 void ba_marg_default_options(BaMargOptions *o);

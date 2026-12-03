@@ -640,6 +640,8 @@ static void test_vi_ba()
 // ---- 5. marginalization prior -----------------------------------------------------------
 // Window without keyframe `drop` (= 0 here): keyframes renumbered, points hosted in it and
 // IMU factors touching it removed (no re-hosting, so nothing is counted twice).
+static bool inv_d(int n, std::vector<double> A, std::vector<double> &Ai);
+
 struct SubWindow {
     std::vector<uint8_t> host, okf;
     std::vector<float> px, py, ou, ov, rho;
@@ -674,10 +676,96 @@ static SubWindow drop_first_kf(const ViWindow &w, const std::vector<float> &rho)
     return sw;
 }
 
+// Prior-only marginalization (VINS MARGIN_SECOND_NEW in the adapter: the frame's IMU data
+// moves into the next preintegration, so only the prior is marginalized). At the prior's
+// linearization point the result must be the Schur complement of the prior itself.
+template <class F>
+static void test_prior_only_marg(const BaPrior &prior, const std::vector<float> &, F restricted, const BaProblem &Q,
+                                 VioArena *arena)
+{
+    BaState s;
+    std::vector<float> rho;
+    restricted(s, rho);
+    static const int32_t zero = 0;
+    BaProblem R;
+    std::memset(&R, 0, sizeof(R));
+    R.num_kf = Q.num_kf;
+    R.point_obs_begin = &zero;
+    std::memcpy(R.gravity, Q.gravity, sizeof(R.gravity));
+    std::memcpy(R.R_bc, Q.R_bc, sizeof(R.R_bc));
+    std::memcpy(R.p_bc, Q.p_bc, sizeof(R.p_bc));
+    R.vision_weight = Q.vision_weight;
+    R.imu_shared_bias = Q.imu_shared_bias;
+    R.prior = &prior;
+    BaOptions opt;
+    ba_default_options(&opt);
+    BaMargOptions mo;
+    ba_marg_default_options(&mo);
+    static BaPrior out;
+    BaMargReport mr;
+    // newest prior block whose pose the prior constrains (other than the first, which also
+    // carries a velocity)
+    const int bs0 = prior.shared_bias ? 9 : 15;
+    int mi = 1;
+    for (int i = prior.num_kf - 1; i > 1; i--)
+        if (prior.H[(i * bs0) * prior.dim + i * bs0] > 0.0f) {
+            mi = i;
+            break;
+        }
+    const int kf_m = prior.kf[mi];
+    ba_marginalize(&R, &s, &opt, kf_m, &mo, &out, arena, &mr);
+    CHECK(mr.status == 0, "prior-only marginalization failed (%d)", mr.status);
+    if (mr.status != 0) return;
+    const int bs = prior.shared_bias ? 9 : 15, n = prior.dim, m0 = mi * bs;
+    std::vector<int> keep;
+    for (int i = 0; i < n; i++)
+        if (i < m0 || i >= m0 + bs) keep.push_back(i);
+    std::vector<double> Hmm(bs * bs), Hi;
+    for (int a = 0; a < bs; a++)
+        for (int b = 0; b < bs; b++) Hmm[a * bs + b] = prior.H[(m0 + a) * n + m0 + b];
+    std::vector<int> unused;  // all-zero rows (velocity of a keyframe no IMU factor touched)
+    for (int a = 0; a < bs; a++)
+        if (Hmm[a * bs + a] == 0.0) {
+            Hmm[a * bs + a] = 1.0;
+            unused.push_back(a);
+        }
+    inv_d(bs, Hmm, Hi);
+    for (int a : unused)
+        for (int b = 0; b < bs; b++) Hi[a * bs + b] = Hi[b * bs + a] = 0.0;
+    const int nr = (int)keep.size();
+    double eh = 0, hmax = 0, eb = 0, bmax = 0;
+    CHECK(out.dim == nr && out.num_kf == prior.num_kf - 1, "prior-only marginalization: dim %d (expected %d)",
+          out.dim, nr);
+    if (out.dim != nr) return;
+    std::vector<double> HiB(bs);  // H_mm^-1 b_m
+    for (int a = 0; a < bs; a++) {
+        HiB[a] = 0;
+        for (int b = 0; b < bs; b++) HiB[a] += Hi[a * bs + b] * prior.b[m0 + b];
+    }
+    for (int i = 0; i < nr; i++) {
+        double bref = prior.b[keep[i]];
+        for (int a = 0; a < bs; a++) bref -= prior.H[keep[i] * n + m0 + a] * HiB[a];
+        eb = std::fmax(eb, std::fabs(out.b[i] - bref));
+        bmax = std::fmax(bmax, std::fabs(bref));
+        for (int j = 0; j < nr; j++) {
+            double href = prior.H[keep[i] * n + keep[j]];
+            for (int a = 0; a < bs; a++)
+                for (int b = 0; b < bs; b++)
+                    href -= prior.H[keep[i] * n + m0 + a] * Hi[a * bs + b] * prior.H[(m0 + b) * n + keep[j]];
+            eh = std::fmax(eh, std::fabs(out.H[i * nr + j] - href));
+            hmax = std::fmax(hmax, std::fabs(href));
+        }
+    }
+    std::printf("prior-only marginalization (%s bias, block %d, %d unused): |H' - Schur| %.2e (max %.2e), |b' - ref| %.2e "
+                "(max %.2e)\n",
+                prior.shared_bias ? "shared" : "per-KF", mi, (int)unused.size(), eh, hmax, eb, bmax);
+    CHECK(eh < 1e-4 * hmax && eb < 1e-3 * bmax + 1e-3, "prior-only marginalization differs from the Schur complement");
+}
+
 static void test_marginalization()
 {
     for (int shared = 0; shared <= 1; shared++)
-        for (int clean = 0; clean <= 1; clean++) {
+        for (int clean = 0; clean <= 2; clean++) {
             const ViWindow w = make_vi_window(1.0 / 460, 1.0, 5);
             BaProblem P = problem_of(w, true);
             P.imu_shared_bias = shared;
@@ -804,6 +892,9 @@ static void test_marginalization()
                 // same cost (reports/E3.md); bounded here, quantified by the sequence test
                 CHECK(dp < 0.03 && dr < 2e-4, "re-solve far from the full-window optimum");
             }
+            if (!clean) test_prior_only_marg(prior, sw.rho, [&](BaState &s2, std::vector<float> &r2) {
+                restricted(s2, r2, 0, 0.0f);
+            }, Q, &arena);
         }
 }
 
@@ -1257,6 +1348,8 @@ static void test_sliding_window()
         {"no prior", 0, 0, 1, kNoise},
         {"prior raw", 1, 0, 1, kNoise},
         {"prior eigen-clean", 1, 1, 1, kNoise},
+        {"prior LDL-clean", 1, 2, 1, kNoise},
+        {"prior LDL-clean, drop hosted", 1, 2, 1, kNoise, 1},
         {"prior raw, datasheet", 1, 0, 1, kSim},
         {"prior raw, per-KF bias", 1, 0, 0, kNoise},
         {"prior raw, drop hosted", 1, 0, 1, kNoise, 1},

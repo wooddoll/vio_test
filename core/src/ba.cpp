@@ -67,6 +67,13 @@ struct Ctx {
 
 inline real clampd(real x) { return vmin(vmax(x, real(kMinDiag)), real(kMaxDiag)); }
 
+// Visual-inertial when there are IMU factors, or when a visual-inertial prior carries the
+// velocity/bias states (prior-only marginalization of a frame without its IMU factors).
+inline bool problem_vi(const BaProblem *P)
+{
+    return P->num_imu > 0 || (P->prior && P->prior->num_kf > 0 && P->prior->vi);
+}
+
 bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
 {
     if (!P || !s || !o || !s->inv_depth) return false;
@@ -83,7 +90,7 @@ bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
     if (P->num_imu < 0 || (P->num_imu > 0 && !P->imu)) return false;
     if (P->prior && P->prior->num_kf > 0) {
         const BaPrior *pr = P->prior;
-        const bool vi = P->num_imu > 0;
+        const bool vi = problem_vi(P);
         if (pr->num_kf > P->num_kf || pr->num_kf > VIO_PRIOR_MAX_KF) return false;
         if ((pr->vi != 0) != vi || (vi && (pr->shared_bias != 0) != (P->imu_shared_bias != 0))) return false;
         const int bs = pr->vi ? (pr->shared_bias ? 9 : 15) : 6;
@@ -797,7 +804,7 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.opt = opt;
     c.nkf = P->num_kf;
     c.np = P->num_points;
-    c.vi = P->num_imu > 0;
+    c.vi = problem_vi(P);
     c.vw = (P->vision_weight > 0.0f) ? P->vision_weight : 1.0f;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
     c.keep_w = opt->store_w || opt->reuse_linearization;
@@ -991,7 +998,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     c.P = P;
     c.opt = o;
     c.nkf = P->num_kf;
-    c.vi = P->num_imu > 0;
+    c.vi = problem_vi(P);
     c.shared = c.vi && P->imu_shared_bias;
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
     layout(c, o->fixed_kf);
@@ -1128,6 +1135,70 @@ bool small_spd_solve(int k, float *M, float *B, int m, float *d, float *id, floa
 }
 }  // namespace
 
+// clean = 2: H = D^1/2 A D^1/2 with unit-diagonal A = L P L^T (LDL^T, no pivoting). Pivots
+// p_j <= thr (rounding noise or negative: directions that only look informative) are set to 0
+// with their column of L; b is projected on the range: b = D^1/2 L beta, beta_j = 0 there.
+// Then H <- D^1/2 L P L^T D^1/2. ~n^3/3 mul+add. L (strictly lower) is stored in W (n x n).
+namespace {
+void ldl_clean(int n, float thr, float *H, float *b, float *W, BaMargReport *rep)
+{
+    float sc[VIO_MAX_KF * 15 + 6], piv[VIO_MAX_KF * 15 + 6], beta[VIO_MAX_KF * 15 + 6];
+    for (int i = 0; i < n; i++) {
+        const float h = H[i * n + i];
+        sc[i] = h > 0.0f ? to_f(vsqrt(real(h))) : 0.0f;  // D^1/2
+    }
+    float pmax = 0.0f, pmin = 3e38f;
+    rep->negative = 0;
+    rep->rank = 0;
+    for (int j = 0; j < n; j++) {
+        const real ij = sc[j] > 0.0f ? real(1.0f) / real(sc[j]) : real(0.0f);
+        real p = real(H[j * n + j]) * ij * ij;
+        for (int k = 0; k < j; k++) p -= real(W[j * n + k]) * W[j * n + k] * piv[k];
+        const float pf = to_f(p);
+        pmax = pf > pmax ? pf : pmax;
+        pmin = pf < pmin ? pf : pmin;
+        rep->negative += pf < 0.0f ? 1 : 0;
+        if (!(pf > thr) || sc[j] == 0.0f) {
+            piv[j] = 0.0f;
+            for (int i = j + 1; i < n; i++) W[i * n + j] = 0.0f;
+            continue;
+        }
+        piv[j] = pf;
+        rep->rank++;
+        const real ip = real(1.0f) / p;
+        for (int i = j + 1; i < n; i++) {
+            const real ii = sc[i] > 0.0f ? real(1.0f) / real(sc[i]) : real(0.0f);
+            real a = real(H[i * n + j]) * ii * ij;
+            for (int k = 0; k < j; k++) a -= real(W[i * n + k]) * W[j * n + k] * piv[k];
+            W[i * n + j] = to_f(a * ip);
+        }
+    }
+    rep->lambda_max = pmax;
+    rep->lambda_min = pmin;
+    // beta = L^-1 D^-1/2 b, dropped components zeroed, b = D^1/2 L beta
+    for (int i = 0; i < n; i++) {
+        real v = sc[i] > 0.0f ? real(b[i]) / real(sc[i]) : real(0.0f);
+        for (int k = 0; k < i; k++) v -= real(W[i * n + k]) * beta[k];
+        beta[i] = to_f(v);
+    }
+    for (int i = 0; i < n; i++)
+        if (piv[i] == 0.0f) beta[i] = 0.0f;
+    for (int i = 0; i < n; i++) {
+        real v = beta[i];
+        for (int k = 0; k < i; k++) v += real(W[i * n + k]) * beta[k];
+        b[i] = to_f(v * sc[i]);
+    }
+    // H = D^1/2 L P L^T D^1/2 (lower triangle, mirrored); L_ii = 1
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j <= i; j++) {
+            real v = real(j == i ? 1.0f : W[i * n + j]) * piv[j];
+            for (int k = 0; k < j; k++) v += real(W[i * n + k]) * W[j * n + k] * piv[k];
+            const float h = to_f(v * sc[i] * sc[j]);
+            H[i * n + j] = H[j * n + i] = h;
+        }
+}
+}  // namespace
+
 extern "C" void ba_marg_default_options(BaMargOptions *o)
 {
     o->clean = 0;
@@ -1157,7 +1228,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
     c.opt = &o;
     c.nkf = P->num_kf;
     c.np = P->num_points;
-    c.vi = P->num_imu > 0;
+    c.vi = problem_vi(P);
     c.shared = c.vi && P->imu_shared_bias;
     c.vw = (P->vision_weight > 0.0f) ? P->vision_weight : 1.0f;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
@@ -1226,11 +1297,36 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
         // X = H_mm^-1 [H_mk | g_m]   (bs x (nk + 1)), stored in Vm
         float *X = Vm;
         const int mc = nk + 1;
-        for (int a = 0; a < bs; a++) {
-            for (int q = 0; q < nk; q++) X[a * mc + q] = Hf[(m0 + a) * nv + keep[q]];
-            X[a * mc + nk] = c.gs[m0 + a];
+        // Variables of kf_m no factor touches (e.g. the velocity of a middle keyframe in a
+        // prior-only marginalization: a VINS prior constrains velocities only of the keyframe
+        // that followed the marginalized one) have an all-zero row: dropped exactly. A block
+        // that is only partially constrained (a pose seen through one or two marginalized
+        // points) is singular up to rounding; then H_mm gets a tiny ridge (1e-7, 1e-5 of its
+        // largest diagonal), which tends to the pseudo-inverse: directions with no information
+        // have no coupling to the kept states either.
+        bool solved = false;
+        float dmax = 0.0f;
+        for (int a = 0; a < bs; a++) dmax = Hf[(m0 + a) * nv + m0 + a] > dmax ? Hf[(m0 + a) * nv + m0 + a] : dmax;
+        for (int attempt = 0; attempt < 3 && !solved; attempt++) {
+            const float ridge = attempt == 0 ? 0.0f : (attempt == 1 ? 1e-7f : 1e-5f) * dmax;
+            for (int a = 0; a < bs; a++) {
+                for (int b = 0; b < bs; b++) Mm[a * bs + b] = Hf[(m0 + a) * nv + m0 + b];
+                for (int q = 0; q < nk; q++) X[a * mc + q] = Hf[(m0 + a) * nv + keep[q]];
+                X[a * mc + nk] = c.gs[m0 + a];
+            }
+            for (int a = 0; a < bs; a++) {
+                if (Mm[a * bs + a] > 1e-9f * dmax) {
+                    Mm[a * bs + a] += ridge;
+                    continue;
+                }
+                for (int b = 0; b < bs; b++) Mm[a * bs + b] = Mm[b * bs + a] = 0.0f;
+                Mm[a * bs + a] = 1.0f;
+                for (int q = 0; q < mc; q++) X[a * mc + q] = 0.0f;
+            }
+            solved = small_spd_solve(bs, Mm, X, mc, d, id, tmp);
+            rep->regularized = attempt;
         }
-        if (!small_spd_solve(bs, Mm, X, mc, d, id, tmp)) {
+        if (!solved) {
             status = -3;
         } else {
             const int n = nk;
@@ -1273,7 +1369,9 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
                 }
             rep->dim = n;
             rep->rank = n;
-            if (mo->clean) {
+            if (mo->clean == 2) {
+                ldl_clean(n, mo->eig_threshold, out->H, out->b, Hf, rep);
+            } else if (mo->clean) {
                 // Eigen-decomposition of the Jacobi-scaled matrix D^-1/2 H D^-1/2 (D = diag H):
                 // H mixes scales of ~1e6 (vision) and ~1e0, so a threshold relative to
                 // lambda_max of H itself would cut real information below the float32 noise

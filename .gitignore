@@ -13,6 +13,7 @@
 
 # Results: keep trajectories, statistics and summary tables; drop logs, copies of
 # baseline configs (GPL), Basalt binary stats and the buggy VINS vio.csv.
+# E3 step 5: prior diagnostics (prior.csv) and the copy of the E0 VINS trajectories.
 /results/**/*.log
 /results/**/config/
 /results/**/vio.csv
@@ -23,3 +24,5 @@
 /build/
 __pycache__/
 /results/E2/opmodel/
+/results/**/prior.csv
+/results/E3s5/vins_mono/

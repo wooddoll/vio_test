@@ -43,7 +43,7 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 정보 형태 prior(`BaPrior`, world 선형화점 고정), `ba_marginalize`(가장 오래된 KF + host 점 Schur 소거), 공유 bias random walk(`ba_prior_bias_walk`), gauge 정합(평행이동 Jacobian) 단위 테스트, 연산 모델(112개 중 108 정확, 4 상한)
 - [x] 고유값 정리(대각 스케일링 + Jacobi)는 18.6M/회로 raw(0.43M)의 45배인데 정확도 차이 없음 → 기본 raw
 - [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
-- [ ] **윈도우 정책:** 소거된 KF에 host된 점을 marginalize 후 버림(이중 계산 없음, 60 s RMSE 절반) vs VINS식 재기준화. 실데이터(긴 트랙)에서 5단계에 비교. 소거하지 않고 재기준화하는 변형은 일부 시드에서 발산
+- [x] **윈도우 정책:** 합성(긴 트랙)에서는 host 점 버림이 60 s RMSE 절반이었지만, 실데이터(EuRoC, 5단계)에서는 버림이 더 나쁨(MH_02 +71%, MH_04 +181%) → **VINS식 재기준화로 결정**
 - [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 해는 오프라인 드리프트 몫 분리 전용으로만 사용하고(DSP hot path는 float32 전용), 실제 오차가 유의미하면 **순수 float32 square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)로 전환
 - [x] `ba_prior_bias_walk` 수치 안정화: $S(I + S H_{bb} S)^{-1}S$, $S = Q^{1/2}$ 형태로 변경(`Q⁻¹` 미생성). double 공분산 형태 기준과 비교해 VINS/데이터시트 잡음 모두 H 상대 오차 1e-7
 - [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
@@ -53,8 +53,13 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 **5단계: VINS-Fusion 어댑터와 실데이터 평가 (E3 완료 기준)**
 - 순서 결정(2026-12-03): float prior 정밀도 분석보다 어댑터를 먼저 한다. VINS-Fusion(Ceres, double)이 시스템 수준 double 기준이므로, core가 ATE +10% 이내면 float prior는 병목이 아니고, 벗어날 때만 오프라인 double 분석 → float32 QR prior로 간다
 - 어댑터 설계: VINS `optimization()`만 교체(초기화, outlier 제거, 실패 판정은 VINS 그대로). VINS 윈도우는 비키프레임 포함 11 프레임 = `VIO_MAX_KF`. preintegration은 VINS의 acc/gyr 버퍼를 core `imu_preint`로 다시 적분. prior는 어댑터가 core `BaPrior`로 따로 유지: MARGIN_OLD → `ba_marginalize(0)` 후 번호 이동, MARGIN_SECOND_NEW → 그 프레임 영상 관측은 버리고(VINS와 같음) prior가 그 프레임을 포함할 때만 prior 블록만 소거(IMU factor는 VINS가 다음 preintegration에 이어 붙이므로 소거하면 이중 계산). Huber 1.0(whitened) = core `huber_delta` 1.5/460 + `vision_weight` 460/1.5
-- [ ] VINS-Fusion `optimization()`을 core 호출로 바꾸는 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음). 11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음
-- [ ] 3단계의 bias 표현을 실데이터에서 확정
+- [x] 어댑터: 로컬 GPL 브랜치 `vio-core-backend`(`VINS_CORE_*` 환경변수, `scripts/run_vins.sh`가 전달). 같은 상태에서 core cost = Ceres cost(808.25 vs 808.06). core 수정: prior-only VI 소거, 부분 구속 KF 소거 ridge 재시도
+- [ ] **11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음** — 1차(`reports/E3.md` 5단계): 8개는 VINS 수준(−67~+46%), MH_04/V1_03/V2_03에서 간헐 발산. solve 2.5 ms vs Ceres 15.7 ms
+- [x] float32 정보 형태 prior는 실데이터에서 부정치가 됨(raw는 MH_01 57 s 발산) → 고유값 정리(18.7M/회) 필수. LDLᵀ pivot 클램프(`clean = 2`, 0.97M)는 bias 정보를 잃어 기본값 불가
+- [ ] **다음 1:** 어댑터에서 소거만 double로 계산하는 오프라인 기준선 → 발산/ATE 중 prior 정밀도 몫 분리. 크면 float32 square-root(QR) prior(고유값 정리 비용도 제거)
+- [ ] 다음 2: Ceres VINS prior(J, r, x0) → `BaPrior` 변환(지금은 core 첫 윈도우가 prior 없이 시작)
+- [ ] 다음 3: 4-DoF gauge, 공유 bias random walk 크기(VINS 환산 acc_w·√dt ≈ 7e-5로 매우 작음)
+- [ ] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정
 - [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)
 - [ ] td는 처음엔 고정. 온라인 td 1차 근사(7.2)는 VINS의 td 추정과 같은 조건에서 비교

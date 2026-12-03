@@ -11,6 +11,9 @@
 #   windows/         E1 window dumps (vio-stats patch), every VINS_DUMP_EVERY-th
 #                    steady-state optimization (env, default 20, 0 = off; not in git)
 #
+# Environment VINS_CORE_* (local vio-core-backend branch, dev_plan E3 step 5) is passed
+# to the node, e.g. VINS_CORE_BACKEND=1 for the core float32 backend.
+#
 # Note: VINS limits solver time (max_solver_time), so results depend on CPU
 # load and playback rate and are not bit-exact between runs.
 set -euo pipefail
@@ -40,8 +43,9 @@ C=/vio_test/results/E0/$NAME/$SEQ
 sed -i -e "s|^output_path:.*|output_path: \"$C/\"|" \
        -e "s|^show_track:.*|show_track: 0|" "$OUT/$CFG"
 
+CORE_ENV="$(env | grep '^VINS_CORE_' | tr '\n' ' ' || true)"
 "$REPO"/docker/ros2/run.sh "
-VINS_DUMP_EVERY=${VINS_DUMP_EVERY:-20} ros2 run vins vins_node $C/$CFG > $C/vins.log 2>&1 &
+$CORE_ENV VINS_DUMP_EVERY=${VINS_DUMP_EVERY:-20} ros2 run vins vins_node $C/$CFG > $C/vins.log 2>&1 &
 VINS=\$!
 python3 /vio_test/tools/odom_to_tum.py --topic /odometry --out $C/traj.txt > $C/recorder.log 2>&1 &
 REC=\$!
