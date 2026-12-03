@@ -76,12 +76,13 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
     - **W(pose-점 블록)를 저장하지 않고**, back-substitution 때 다시 계산한다.
   - 축소 시스템 해법: dense LDLᵀ. 비양정이면 damping을 키워 재시도한다.
   - 입력: E0의 VINS 패치로 덤프한 윈도우(아래 형식). 덤프 간격은 20회 최적화마다 1개, 전체 약 300~600개 케이스.
-- **덤프 형식(제안):** 케이스 디렉터리마다 다음 파일을 둔다.
+- **덤프 형식:** VINS 패치(`window_dump.h`, `VINS_DUMP_EVERY`, 기본 20)가 `<결과>/windows/<case>/`에 쓴다. 검증 도구는 `tools/window_dump_check.py`.
   - `meta.txt`: `num_kf num_points num_obs timestamp`
-  - `kf_poses.bin`: float32 [KF][R(3×3 row-major), t(3)], world→camera
-  - `points.bin`: float32 [point] (host_kf, 역깊이, host 정규화 좌표 x, y)
-  - `obs.bin`: [obs] (point_idx u16, kf_idx u8, 정규화 좌표 x, y float32)
-  - `vins_after.bin`: VINS 최적화 직후 상태(참고용)
+  - `kf_poses.bin`: float32 [KF][R(3×3 row-major), t(3)], world→camera. VINS 최적화 직전 상태(초기값)
+  - `points.bin`: float32 [point] (host_kf, 역깊이, host 정규화 좌표 x, y). VINS가 문제에 넣는 점(관측 4개 이상)만, VINS 순서
+  - `obs.bin`: 12 B 레코드 [obs] (point_idx u16, kf_idx u8, pad u8, 정규화 좌표 x, y float32). host 관측은 빼고 target 관측만
+  - `vins_after.bin`: float32 [KF][12] pose + float32 [point] 역깊이. `ceres::Solve` 직후의 원시 상태(VINS의 yaw/위치 재고정 전, 초기값과 같은 gauge). VINS는 IMU, prior, Huber loss도 쓰므로 참고용
+  - mono(camera 0)만. 정규화 좌표라 카메라 모델(pinhole, KB)과 무관
 - **완료 기준:**
   - 기준 해(Ceres double, 같은 잔차, loss 없음, 충분한 반복) 대비 SSE 비율: median ≤ 1.001, max ≤ 1.01.
   - 역깊이 ≤ 0 또는 카메라 뒤로 간 점: 0개.

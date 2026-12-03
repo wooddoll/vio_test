@@ -8,6 +8,8 @@
 #   vins_stats.csv   backend statistics per optimization (vio-stats patch)
 #   config/          exact config used
 #   vins.log         node stdout/stderr
+#   windows/         E1 window dumps (vio-stats patch), every VINS_DUMP_EVERY-th
+#                    steady-state optimization (env, default 20, 0 = off; not in git)
 #
 # Note: VINS limits solver time (max_solver_time), so results depend on CPU
 # load and playback rate and are not bit-exact between runs.
@@ -39,7 +41,7 @@ sed -i -e "s|^output_path:.*|output_path: \"$C/\"|" \
        -e "s|^show_track:.*|show_track: 0|" "$OUT/$CFG"
 
 "$REPO"/docker/ros2/run.sh "
-ros2 run vins vins_node $C/$CFG > $C/vins.log 2>&1 &
+VINS_DUMP_EVERY=${VINS_DUMP_EVERY:-20} ros2 run vins vins_node $C/$CFG > $C/vins.log 2>&1 &
 VINS=\$!
 python3 /vio_test/tools/odom_to_tum.py --topic /odometry --out $C/traj.txt > $C/recorder.log 2>&1 &
 REC=\$!

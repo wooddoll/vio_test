@@ -19,3 +19,4 @@
 /results/**/stats_*.ubjson
 /results/**/groundtruth.txt
 /results/**/basalt_ate.txt
+/results/**/windows/
