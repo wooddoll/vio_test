@@ -33,7 +33,7 @@
 | 분기 | 내부 루프에서 데이터 의존 분기를 최소화한다(마스크/select 형태 선호) |
 | 계측 | phase별로 **연산 수**(mul/add, div, sqrt, 기타)와 **arena 최대 사용량**을 세는 계측 빌드 옵션을 둔다 |
 
-phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba_schur`, `ba_solve`, `ba_backsub`, `marginalize`, `msckf_update`(E4b), `reloc_search`, `reloc_pnp`, `pose_graph`(E7).
+phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba_schur`, `ba_solve`, `ba_backsub`, `ba_eval`(후보 step 비용 평가, E1에서 추가), `marginalize`, `msckf_update`(E4b), `reloc_search`, `reloc_pnp`, `pose_graph`(E7).
 
 ### 1.3 평가 공통
 
@@ -75,7 +75,10 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
     - 점 블록이 스칼라이므로 점 단위로 J를 계산해 S(축소 pose 시스템)와 rhs에 바로 누적한다.
     - **W(pose-점 블록)를 저장하지 않고**, back-substitution 때 다시 계산한다.
   - 축소 시스템 해법: dense LDLᵀ. 비양정이면 damping을 키워 재시도한다.
-  - 입력: E0의 VINS 패치로 덤프한 윈도우(아래 형식). 덤프 간격은 20회 최적화마다 1개, 전체 약 300~600개 케이스.
+  - 입력: E0의 VINS 패치로 덤프한 윈도우(아래 형식). 덤프 간격은 20회 최적화마다 1개. `vins_mono_r4`에서 964개 생성.
+  - 평가 세트: 깨끗함(초기 재투영 RMS ≤ 5 px, 카메라 뒤 점 0개) + well-posed(잔차 수 ≥ 미지수 × 2)인 762개. VINS 발산 구간에는 점이 1~3개인 윈도우가 있어 제외한다.
+  - 역깊이 하한(1e-3): 초기값을 올리고, step 후 클램프하고, 하한에서 바깥으로 밀리는 점은 그 step에서 고정(active set). 기준 해에도 같은 하한을 둔다. loss 없는 잔차에서 outlier 점이 역깊이 0을 넘어가는 비물리적 해를 막기 위해 E2 항목을 앞당겼다.
+  - 결과: `reports/E1.md` (주요 세트 SSE 비율 median 1.000000, max 1.0154(예외 1개), arena 27 KB, solve당 mul+add p50 7.7e6)
 - **덤프 형식:** VINS 패치(`window_dump.h`, `VINS_DUMP_EVERY`, 기본 20)가 `<결과>/windows/<case>/`에 쓴다. 검증 도구는 `tools/window_dump_check.py`.
   - `meta.txt`: `num_kf num_points num_obs timestamp`
   - `kf_poses.bin`: float32 [KF][R(3×3 row-major), t(3)], world→camera. VINS 최적화 직전 상태(초기값)
@@ -94,7 +97,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **작업:**
   - 반복 상한(예: 4/8/16)과 warm start(이전 윈도우 해)를 넣는다.
   - Huber loss(IRLS 가중치)를 넣는다.
-  - 역깊이 하한 클램프를 넣는다.
+  - 역깊이 하한: E1에서 구현함. E2에서는 하한 값과 Huber의 상호작용을 본다.
   - 연산 예산(연산 수 상한)을 초과하면 조기 종료한다.
 - **완료 기준:** 반복 상한별 SSE 열화 분포와 연산 수 꼬리(p99, max)를 보고하고, 권장 설정을 제시한다.
 

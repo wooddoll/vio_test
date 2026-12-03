@@ -1,0 +1,102 @@
+/* Vision-only sliding-window bundle adjustment (dev_plan E1). C compatible API.
+ *
+ * Parameterization
+ *   keyframe k: world->camera rotation R_k (row-major 3x3) and translation t_k
+ *   point p:    inverse depth rho_p in its host keyframe h, bearing b_p = (x, y, 1)
+ *               on the host's normalized image plane (fixed)
+ * Residual of a target observation (u, v) of point p in keyframe t != h:
+ *   X' = R_th (b_p - rho_p t_h) + rho_p t_t,   R_th = R_t R_h^T
+ *   r  = (X'_x / X'_z - u,  X'_y / X'_z - v)        (normalized image plane, no loss)
+ * X' is rho_p times the point in camera t, so the projection is unchanged and the
+ * residual is linear in rho_p before the division.
+ * Pose update (left, decoupled): R <- Exp(w) R,  t <- t + v.  One keyframe is fixed;
+ * internally the world frame is moved to it (float32 range), and moved back on return.
+ */
+#ifndef VIO_BA_H
+#define VIO_BA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vio/arena.h"
+#include "vio/config.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct BaProblem {
+    int num_kf;     /* <= VIO_MAX_KF */
+    int num_points; /* <= VIO_MAX_LANDMARKS */
+    int num_obs;    /* target observations */
+    const uint8_t *point_host;  /* [num_points] host keyframe */
+    const float *point_x;       /* [num_points] host normalized x */
+    const float *point_y;       /* [num_points] host normalized y */
+    const int32_t *point_obs_begin; /* [num_points + 1] CSR: obs of point p are
+                                       [begin[p], begin[p+1]), at most VIO_MAX_OBS_PER_POINT */
+    const uint8_t *obs_kf;      /* [num_obs] target keyframe (!= host) */
+    const float *obs_u;         /* [num_obs] normalized x */
+    const float *obs_v;         /* [num_obs] normalized y */
+} BaProblem;
+
+typedef struct BaState {
+    float R[VIO_MAX_KF][9]; /* world->camera */
+    float t[VIO_MAX_KF][3];
+    float *inv_depth;       /* [num_points], caller owned */
+} BaState;
+
+typedef struct BaOptions {
+    int max_iterations;        /* LM iterations, accepted + rejected (default 50) */
+    float function_tolerance;  /* stop when |dcost| <= tol * cost after a step (1e-6) */
+    float gradient_tolerance;  /* stop when max |J^T r| <= tol (1e-10) */
+    float initial_radius;      /* trust region radius, damping mu = 1/radius (1e4) */
+    float min_relative_decrease; /* accept step if actual/predicted > this (1e-3) */
+    float min_inv_depth;       /* inverse depth lower bound (1e-3, i.e. depth <= 1 km): initial
+                                  values are raised to it, steps are clamped to it, and a point
+                                  at the bound whose gradient points outward is held fixed for
+                                  that step (active set). 0 disables; then steps with rho <= 0
+                                  are rejected */
+    int fixed_kf;              /* gauge: this keyframe's pose is held fixed (0) */
+    int store_w;               /* 1: keep W (pose-point blocks) for back-substitution
+                                  instead of recomputing Jacobians (E1 comparison) */
+} BaOptions;
+
+typedef enum BaStatus {
+    BA_CONVERGED_FUNCTION = 0,
+    BA_CONVERGED_GRADIENT = 1,
+    BA_MAX_ITERATIONS = 2,
+    BA_RADIUS_UNDERFLOW = 3,
+    BA_ERR_INPUT = -1,
+    BA_ERR_ARENA = -2,
+    BA_ERR_NONFINITE = -3
+} BaStatus;
+
+typedef struct BaReport {
+    int status;            /* BaStatus */
+    int iterations;        /* accepted + rejected */
+    int successful;        /* accepted steps */
+    int ldlt_failures;     /* reduced system not positive definite -> step rejected */
+    int cheirality_rejects;/* step rejected: it increased the number of observations behind
+                              a camera (or points with rho <= 0) */
+    int clamped;           /* inverse depths raised to min_inv_depth (initial + accepted steps) */
+    int linearizations;    /* passes over all observations building the reduced system */
+    float initial_sse;     /* sum of squared residuals */
+    float final_sse;
+    size_t arena_used_peak;/* bytes, from the arena high-water mark during the solve */
+} BaReport;
+
+void ba_default_options(BaOptions *opt);
+
+/* Optimizes state in place. Returns the status (also in report->status).
+ * All work buffers come from arena; nothing is allocated otherwise. */
+int ba_solve(const BaProblem *problem, BaState *state, VioArena *arena,
+             const BaOptions *options, BaReport *report);
+
+/* Sum of squared residuals at state (float, same residual as ba_solve). Uses no arena. */
+float ba_sse(const BaProblem *problem, const BaState *state);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

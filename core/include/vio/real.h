@@ -1,0 +1,67 @@
+/* Hot-path scalar type.
+ *
+ * Normal build: vio::real is float.
+ * Instrumented build (VIO_OPCOUNT): vio::real is cfloat, a float wrapper that counts
+ * every arithmetic operation into the current phase (opcount.h). Kernels are written
+ * once against vio::real, so counts follow the code exactly.
+ *
+ * Buffers are stored as float; loads/stores between float and real are not counted.
+ */
+#ifndef VIO_REAL_H
+#define VIO_REAL_H
+
+#include <cmath>
+
+#include "vio/opcount.h"
+
+namespace vio {
+
+#ifdef VIO_OPCOUNT
+
+struct cfloat {
+    float v;
+    cfloat() = default;
+    constexpr cfloat(float x) : v(x) {}  // NOLINT: implicit on purpose (literals, loads)
+    cfloat &operator+=(cfloat o) { opc_add(); v += o.v; return *this; }
+    cfloat &operator-=(cfloat o) { opc_add(); v -= o.v; return *this; }
+    cfloat &operator*=(cfloat o) { opc_mul(); v *= o.v; return *this; }
+    cfloat &operator/=(cfloat o) { opc_div(); v /= o.v; return *this; }
+};
+inline cfloat operator+(cfloat a, cfloat b) { opc_add(); return cfloat(a.v + b.v); }
+inline cfloat operator-(cfloat a, cfloat b) { opc_add(); return cfloat(a.v - b.v); }
+inline cfloat operator*(cfloat a, cfloat b) { opc_mul(); return cfloat(a.v * b.v); }
+inline cfloat operator/(cfloat a, cfloat b) { opc_div(); return cfloat(a.v / b.v); }
+inline cfloat operator-(cfloat a) { return cfloat(-a.v); } /* sign flip: free */
+inline bool operator<(cfloat a, cfloat b) { opc_other(); return a.v < b.v; }
+inline bool operator>(cfloat a, cfloat b) { opc_other(); return a.v > b.v; }
+inline bool operator<=(cfloat a, cfloat b) { opc_other(); return a.v <= b.v; }
+inline bool operator>=(cfloat a, cfloat b) { opc_other(); return a.v >= b.v; }
+inline cfloat vsqrt(cfloat a) { opc_sqrt(); return cfloat(std::sqrt(a.v)); }
+inline cfloat vsin(cfloat a) { opc_other(); return cfloat(std::sin(a.v)); }
+inline cfloat vcos(cfloat a) { opc_other(); return cfloat(std::cos(a.v)); }
+inline cfloat vabs(cfloat a) { opc_other(); return cfloat(std::fabs(a.v)); }
+inline cfloat vmin(cfloat a, cfloat b) { opc_other(); return cfloat(a.v < b.v ? a.v : b.v); }
+inline cfloat vmax(cfloat a, cfloat b) { opc_other(); return cfloat(a.v > b.v ? a.v : b.v); }
+inline cfloat vselect(bool c, cfloat a, cfloat b) { opc_other(); return c ? a : b; }
+inline float to_f(cfloat a) { return a.v; }
+inline bool is_finite(cfloat a) { opc_other(); return std::isfinite(a.v); }
+using real = cfloat;
+
+#else
+
+inline float vsqrt(float a) { return std::sqrt(a); }
+inline float vsin(float a) { return std::sin(a); }
+inline float vcos(float a) { return std::cos(a); }
+inline float vabs(float a) { return std::fabs(a); }
+inline float vmin(float a, float b) { return a < b ? a : b; }
+inline float vmax(float a, float b) { return a > b ? a : b; }
+inline float vselect(bool c, float a, float b) { return c ? a : b; }
+inline float to_f(float a) { return a; }
+inline bool is_finite(float a) { return std::isfinite(a); }
+using real = float;
+
+#endif
+
+}  // namespace vio
+
+#endif

@@ -17,6 +17,14 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [ ] UZH-FPV에서 화면 전환 구간 분석: `vins_stats.csv`의 feature 수 급감 구간과 ATE 오차 구간을 겹쳐 보고, VINS(등속 예측, 실패 감지 없음), OpenVINS, Basalt를 비교
 - [ ] (가능하면) DM-VIO, SVO Pro baseline
 
+## E1/E2 core BA
+
+- [x] E1 vision-only 윈도우 BA(core) + Ceres 기준 해 + 연산 수 계측 (`reports/E1.md`)
+- [ ] indoor_forward_7 #69(VINS가 scale을 잃은 윈도우, 역깊이 하한에 붙은 점 56개): SSE 비율 1.0154에서 radius underflow. 하한에 붙은 점이 많을 때 LM 모델이 맞지 않는 원인 확인(active set 판정, float32 정밀도)
+- [ ] (E2) 반복 상한 4/8/16 + warm start, Huber(IRLS)를 "깨끗하지 않음" 세트 154개 포함해 평가
+- [ ] (E2) 거부된 step에서 Jacobian 재사용(현재는 매 시도마다 축소 시스템을 처음부터 생성)
+- [ ] (E2/E3) Schur 누적 비용 절감: 현재 solve 연산의 60%. 점마다 (관측 수 + 1)²/2개 6×6 블록 rank-1 갱신
+
 ## E4 frontend (dev_plan E4에 반영됨)
 
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
