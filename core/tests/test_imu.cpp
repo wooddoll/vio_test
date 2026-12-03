@@ -807,6 +807,83 @@ static void test_marginalization()
         }
 }
 
+// ba_prior_bias_walk against the covariance form in double: H' = (H^-1 + E Q E^T)^-1,
+// b' = H' H^-1 b, for the VINS and the datasheet random walk.
+static bool inv_d(int n, std::vector<double> A, std::vector<double> &Ai)  // Gauss-Jordan
+{
+    Ai.assign(n * n, 0.0);
+    for (int i = 0; i < n; i++) Ai[i * n + i] = 1;
+    for (int c = 0; c < n; c++) {
+        int p = c;
+        for (int r = c + 1; r < n; r++)
+            if (std::fabs(A[r * n + c]) > std::fabs(A[p * n + c])) p = r;
+        if (std::fabs(A[p * n + c]) < 1e-300) return false;
+        for (int k = 0; k < n; k++) std::swap(A[c * n + k], A[p * n + k]), std::swap(Ai[c * n + k], Ai[p * n + k]);
+        const double d = A[c * n + c];
+        for (int k = 0; k < n; k++) A[c * n + k] /= d, Ai[c * n + k] /= d;
+        for (int r = 0; r < n; r++) {
+            if (r == c) continue;
+            const double f = A[r * n + c];
+            for (int k = 0; k < n; k++) A[r * n + k] -= f * A[c * n + k], Ai[r * n + k] -= f * Ai[c * n + k];
+        }
+    }
+    return true;
+}
+static void test_bias_walk()
+{
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<double> U(-1, 1);
+    for (int ds = 0; ds <= 1; ds++) {
+        const ImuNoise &nz = ds ? kSim : kNoise;
+        static BaPrior pr;
+        std::memset(&pr, 0, sizeof(pr));
+        pr.num_kf = 2;
+        pr.vi = 1;
+        pr.shared_bias = 1;
+        pr.dim = 2 * 9 + 6;
+        const int n = pr.dim;
+        // SPD H = J^T J with a bias block of preintegration-like size (~1e4) and poses ~1e6
+        std::vector<double> J(n * n), H(n * n, 0.0), b(n);
+        for (int i = 0; i < n; i++) {
+            const double sc = i < 18 ? 1e3 : 1e2;
+            for (int k = 0; k < n; k++) J[k * n + i] = sc * (U(rng) + (k == i ? 3.0 : 0.0));
+        }
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                for (int k = 0; k < n; k++) H[i * n + j] += J[k * n + i] * J[k * n + j];
+        for (int i = 0; i < n; i++) b[i] = 1e3 * U(rng);
+        for (int i = 0; i < n * n; i++) pr.H[i] = (float)H[i];
+        for (int i = 0; i < n; i++) pr.b[i] = (float)b[i];
+        pr.c = 100.0f;
+        const double dt = 0.25;
+        ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w);
+        std::vector<double> Hi, C, Hn;
+        inv_d(n, H, Hi);
+        C = Hi;
+        for (int a = 0; a < 6; a++)
+            C[(18 + a) * n + 18 + a] += (a < 3 ? nz.acc_w * nz.acc_w : nz.gyr_w * nz.gyr_w) * dt;
+        inv_d(n, C, Hn);
+        double eh = 0, hmax = 0, eb = 0, bmax = 0;
+        for (int i = 0; i < n; i++) {
+            double bn = 0;
+            for (int j = 0; j < n; j++) {
+                double hb = 0;
+                for (int k = 0; k < n; k++) hb += Hi[j * n + k] * b[k];
+                bn += Hn[i * n + j] * hb;
+                eh = std::fmax(eh, std::fabs(pr.H[i * n + j] - Hn[i * n + j]));
+                hmax = std::fmax(hmax, std::fabs(Hn[i * n + j]));
+            }
+            eb = std::fmax(eb, std::fabs(pr.b[i] - bn));
+            bmax = std::fmax(bmax, std::fabs(bn));
+        }
+        double hdiff = 0;  // size of the change itself
+        for (int i = 0; i < n * n; i++) hdiff = std::fmax(hdiff, std::fabs(Hn[i] - H[i]));
+        std::printf("bias walk (%s): |H' - ref| %.2e (max %.2e, change %.2e), |b' - ref| %.2e (max %.2e)\n",
+                    ds ? "datasheet" : "VINS noise", eh, hmax, hdiff, eb, bmax);
+        CHECK(eh < 1e-5 * hmax && eb < 1e-4 * bmax, "bias walk deviates from the covariance form");
+    }
+}
+
 // ---- 6. sliding window over a synthetic sequence -----------------------------------------
 struct SeqCfg {
     const char *name;
@@ -1461,6 +1538,7 @@ int main(int argc, char **argv)
     test_vi_ba();
     test_vi_opmodel();
     test_marginalization();
+    test_bias_walk();
     test_sliding_window();
     report_preint_ops();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);

@@ -45,12 +45,14 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
 - [ ] **윈도우 정책:** 소거된 KF에 host된 점을 marginalize 후 버림(이중 계산 없음, 60 s RMSE 절반) vs VINS식 재기준화. 실데이터(긴 트랙)에서 5단계에 비교. 소거하지 않고 재기준화하는 변형은 일부 시드에서 발산
 - [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 해는 오프라인 드리프트 몫 분리 전용으로만 사용하고(DSP hot path는 float32 전용), 실제 오차가 유의미하면 **순수 float32 square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)로 전환
-- [ ] `ba_prior_bias_walk` 수치 안정화: 현재 `H_bb + Q⁻¹`은 데이터시트 `gyr_w = 2e-6`에서 `Q⁻¹ ≈ 1e12`로 `H_bb`가 float32 가수부 밖으로 밀림 → $Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 변경 검토
+- [x] `ba_prior_bias_walk` 수치 안정화: $S(I + S H_{bb} S)^{-1}S$, $S = Q^{1/2}$ 형태로 변경(`Q⁻¹` 미생성). double 공분산 형태 기준과 비교해 VINS/데이터시트 잡음 모두 H 상대 오차 1e-7
 - [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
 - [ ] 두 번째 최신 KF 소거(VINS의 비키프레임 처리)는 E4에서 비키프레임을 윈도우에 넣지 않으므로 보류
 - [ ] 소거 시 저품질 점 제외(7.2), best-parallax host(7.2)는 윈도우 정책 비교와 함께
 
 **5단계: VINS-Fusion 어댑터와 실데이터 평가 (E3 완료 기준)**
+- 순서 결정(2026-12-03): float prior 정밀도 분석보다 어댑터를 먼저 한다. VINS-Fusion(Ceres, double)이 시스템 수준 double 기준이므로, core가 ATE +10% 이내면 float prior는 병목이 아니고, 벗어날 때만 오프라인 double 분석 → float32 QR prior로 간다
+- 어댑터 설계: VINS `optimization()`만 교체(초기화, outlier 제거, 실패 판정은 VINS 그대로). VINS 윈도우는 비키프레임 포함 11 프레임 = `VIO_MAX_KF`. preintegration은 VINS의 acc/gyr 버퍼를 core `imu_preint`로 다시 적분. prior는 어댑터가 core `BaPrior`로 따로 유지: MARGIN_OLD → `ba_marginalize(0)` 후 번호 이동, MARGIN_SECOND_NEW → 그 프레임 영상 관측은 버리고(VINS와 같음) prior가 그 프레임을 포함할 때만 prior 블록만 소거(IMU factor는 VINS가 다음 preintegration에 이어 붙이므로 소거하면 이중 계산). Huber 1.0(whitened) = core `huber_delta` 1.5/460 + `vision_weight` 460/1.5
 - [ ] VINS-Fusion `optimization()`을 core 호출로 바꾸는 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음). 11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음
 - [ ] 3단계의 bias 표현을 실데이터에서 확정
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정

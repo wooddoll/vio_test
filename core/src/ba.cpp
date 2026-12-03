@@ -1341,34 +1341,38 @@ extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr
     if (!pr || pr->num_kf == 0 || !pr->vi || !pr->shared_bias || !(dt > 0.0f)) return;
     PhaseScope ps(VIO_PHASE_MARGINALIZE);
     const int n = pr->dim, o = n - 6;
-    // M = (E^T H E + Q^-1)^-1, H' = H - H E M E^T H, b' = b - H E M E^T b, c' = c - b^T E M E^T b
-    float A[36], HE[VIO_PRIOR_MAX_DIM * 7], d[6], id[6], tmp[VIO_PRIOR_MAX_DIM];
+    // Exact update for b_new = b_old + w, w ~ N(0, Q), Q = diag(acc_w^2 dt, gyr_w^2 dt):
+    //   M = (E^T H E + Q^-1)^-1 = S (I + S H_bb S)^-1 S,  S = Q^1/2
+    //   H' = H - H E M E^T H,  b' = b - H E M E^T b,  c' = c - b^T E M E^T b
+    // The S form never builds Q^-1 (1e12 with datasheet noise, which would push H_bb below
+    // the float32 mantissa of the diagonal). With Y = S E^T [H | b], the update is
+    // H' = H - Y^T (I + S H_bb S)^-1 Y.
+    const real sa = vsqrt(real(acc_w) * acc_w * dt), sg = vsqrt(real(gyr_w) * gyr_w * dt);
+    real sd[6];
+    for (int a = 0; a < 6; a++) sd[a] = a < 3 ? sa : sg;
+    float A[36], d[6], id[6], tmp[VIO_PRIOR_MAX_DIM + 1];
     for (int a = 0; a < 6; a++)
-        for (int b = 0; b < 6; b++) A[a * 6 + b] = pr->H[(o + a) * n + o + b];
-    const real qa = real(acc_w) * acc_w * dt, qg = real(gyr_w) * gyr_w * dt;
-    for (int a = 0; a < 6; a++) A[a * 6 + a] = to_f(real(A[a * 6 + a]) + real(1.0f) / (a < 3 ? qa : qg));
-    // Y = M [E^T H | E^T b]  (6 x (n + 1))
+        for (int b = 0; b < 6; b++)
+            A[a * 6 + b] = to_f(sd[a] * pr->H[(o + a) * n + o + b] * sd[b] + real(a == b ? 1.0f : 0.0f));
     const int mc = n + 1;
+    float Y[6 * (VIO_PRIOR_MAX_DIM + 1)], Z[6 * (VIO_PRIOR_MAX_DIM + 1)];
     for (int a = 0; a < 6; a++) {
-        for (int j = 0; j < n; j++) HE[a * mc + j] = pr->H[(o + a) * n + j];
-        HE[a * mc + n] = pr->b[o + a];
+        for (int j = 0; j < n; j++) Y[a * mc + j] = to_f(sd[a] * pr->H[(o + a) * n + j]);
+        Y[a * mc + n] = to_f(sd[a] * pr->b[o + a]);
     }
-    // keep a copy of E^T H, E^T b rows before solving
-    float EH[6 * (VIO_PRIOR_MAX_DIM + 1)];
-    memcpy(EH, HE, sizeof(float) * 6 * mc);
-    if (!small_spd_solve(6, A, HE, mc, d, id, tmp)) return;
-    for (int i = 0; i < n; i++) {
+    memcpy(Z, Y, sizeof(float) * 6 * mc);
+    if (!small_spd_solve(6, A, Z, mc, d, id, tmp)) return;  // Z = (I + S H_bb S)^-1 Y
+    for (int i = 0; i < n; i++)
         for (int j = i; j < n; j++) {
             real sum = pr->H[i * n + j];
-            for (int a = 0; a < 6; a++) sum -= real(EH[a * mc + i]) * HE[a * mc + j];
+            for (int a = 0; a < 6; a++) sum -= real(Y[a * mc + i]) * Z[a * mc + j];
             pr->H[i * n + j] = pr->H[j * n + i] = to_f(sum);
         }
-    }
     real cc = pr->c;
-    for (int a = 0; a < 6; a++) cc -= real(EH[a * mc + n]) * HE[a * mc + n];
+    for (int a = 0; a < 6; a++) cc -= real(Y[a * mc + n]) * Z[a * mc + n];
     for (int i = 0; i < n; i++) {
         real sum = pr->b[i];
-        for (int a = 0; a < 6; a++) sum -= real(EH[a * mc + i]) * HE[a * mc + n];
+        for (int a = 0; a < 6; a++) sum -= real(Y[a * mc + i]) * Z[a * mc + n];
         tmp[i] = to_f(sum);
     }
     memcpy(pr->b, tmp, sizeof(float) * n);
