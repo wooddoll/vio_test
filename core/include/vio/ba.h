@@ -28,6 +28,29 @@
 extern "C" {
 #endif
 
+/* Marginalization prior (E3 step 4), information form over the states of the keyframes it
+ * covers, linearized at x_lin (world frame):
+ *   sse_prior(x) = c + 2 b^T dx + dx^T H dx,   dx = x [-] x_lin
+ *   pose: dx = [Log(R R_lin^T), t_w - t_lin]  (left rotation increment, as in BA; t_w is the
+ *         world-frame translation, so the solver's translation-only gauge shift is applied
+ *         through the Jacobian), velocity and biases: differences.
+ * Layout: block i (prior keyframe i <-> problem keyframe kf[i]) = [pose 6, (v 3, (b 6))],
+ * the shared bias (6) last. VINS-style: the prior keeps its linearization point; the other
+ * factors are relinearized as usual (no full FEJ). */
+#define VIO_PRIOR_MAX_KF (VIO_MAX_KF - 1)
+#define VIO_PRIOR_MAX_DIM (VIO_PRIOR_MAX_KF * 15)
+typedef struct BaPrior {
+    int num_kf;                 /* 0 = no prior */
+    int kf[VIO_PRIOR_MAX_KF];   /* problem keyframe of prior block i, increasing */
+    int vi, shared_bias;        /* block layout (must match the problem) */
+    int dim;
+    float R_lin[VIO_PRIOR_MAX_KF][9], t_lin[VIO_PRIOR_MAX_KF][3];
+    float v_lin[VIO_PRIOR_MAX_KF][3], ba_lin[VIO_PRIOR_MAX_KF][3], bg_lin[VIO_PRIOR_MAX_KF][3];
+    float H[VIO_PRIOR_MAX_DIM * VIO_PRIOR_MAX_DIM]; /* dim x dim, full symmetric, row stride dim */
+    float b[VIO_PRIOR_MAX_DIM];
+    float c;
+} BaPrior;
+
 typedef struct BaProblem {
     int num_kf;     /* <= VIO_MAX_KF */
     int num_points; /* <= VIO_MAX_LANDMARKS */
@@ -56,6 +79,8 @@ typedef struct BaProblem {
                                    out (b_j - b_i = 0). Bias drift over a few seconds is far
                                    below the bias estimation error, and the stiff random-walk
                                    information (~1e12 with datasheet noise) never enters float32 */
+    const BaPrior *prior;       /* marginalization prior or NULL. Any keyframes; for the fixed
+                                   keyframe the prior is conditioned on its pose */
 } BaProblem;
 
 typedef struct BaState {
@@ -121,6 +146,7 @@ typedef struct BaReport {
     float initial_sse;     /* cost: sum of rho(|r|^2) (= SSE without loss) */
     float final_sse;       /* includes the IMU part in visual-inertial mode */
     float final_imu_sse;   /* IMU part of final_sse (whitened squared norm) */
+    float final_prior_sse; /* prior part of final_sse */
     int final_rejects;     /* rejected steps after the last accepted one */
     unsigned long est_ops; /* model mul+add spent (initial evaluation + passes), upper bound */
     size_t arena_used_peak;/* bytes, from the arena high-water mark during the solve */
@@ -134,7 +160,7 @@ int ba_solve(const BaProblem *problem, BaState *state, VioArena *arena,
              const BaOptions *options, BaReport *report);
 
 /* Op-cost model (mul+add of the float kernels), fitted exactly in E2 (reports/E2.md),
- * extended to the visual-inertial mode in E3:
+ * extended to the visual-inertial mode and the marginalization prior in E3:
  *   iteration = linearization + Schur accumulation + LDL^T + back-substitution + evaluation
  *   initial   = one evaluation + gauge shift to/from the fixed keyframe (once per solve)
  * Exact when no point is at its active bound and no LDL^T fails; an upper
@@ -145,6 +171,35 @@ typedef struct BaOpEstimate {
     unsigned long reuse;     /* pass after a rejected step with reuse_linearization */
 } BaOpEstimate;
 void ba_estimate_ops(const BaProblem *problem, const BaOptions *options, BaOpEstimate *out);
+
+/* Marginalization (E3 step 4). Removes keyframe kf_m from the solved window (state in the
+ * world frame, as ba_solve returns it): the points hosted in kf_m, the IMU factors touching
+ * kf_m and the problem's prior are linearized at state, the inverse depths and kf_m's states
+ * are eliminated (Schur complement), and the result over all other keyframes is written to
+ * out (out->kf[] = problem keyframe indices; the caller renumbers them for the next window).
+ * Observations in kf_m of points hosted elsewhere are dropped. Robust weights (Huber) and
+ * vision_weight are those of options / problem. Shared bias: kept (not marginalized). */
+typedef struct BaMargOptions {
+    int clean;          /* 0: keep H as computed; 1: eigen-decompose and drop eigenvalues
+                           <= eig_threshold * lambda_max (and negative ones), VINS-style */
+    float eig_threshold;/* relative (1e-6) */
+} BaMargOptions;
+typedef struct BaMargReport {
+    int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite */
+    int dim;             /* prior dimension */
+    int rank;            /* kept eigenvalues (clean = 1), else dim */
+    int negative;        /* eigenvalues < 0 before cleaning (clean = 1) */
+    float lambda_max, lambda_min;  /* before cleaning (clean = 1) */
+    size_t arena_used_peak;
+} BaMargReport;
+void ba_marg_default_options(BaMargOptions *o);
+int ba_marginalize(const BaProblem *problem, const BaState *state, const BaOptions *options, int kf_m,
+                   const BaMargOptions *marg_options, BaPrior *out, VioArena *arena, BaMargReport *report);
+
+/* Shared-bias prior: bias random walk over dt seconds (sigma^2 = acc_w^2 dt, gyr_w^2 dt) is
+ * added to the bias covariance of the prior (exact in information form, rank-6 update).
+ * Call when the window slides by dt. */
+void ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w);
 
 /* Sum of squared residuals at state (float, same residual as ba_solve). Uses no arena. */
 float ba_sse(const BaProblem *problem, const BaState *state);

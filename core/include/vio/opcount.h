@@ -19,6 +19,7 @@ typedef enum VioPhase {
     VIO_PHASE_BA_EVAL,      /* cost evaluation of a candidate step */
     VIO_PHASE_IMU_PREINT,   /* IMU preintegration (per sample) and factor finalization */
     VIO_PHASE_BA_IMU,       /* IMU factors in BA: residual, Jacobians, accumulation, cost */
+    VIO_PHASE_BA_PRIOR,     /* marginalization prior in BA: dx, gradient, Hessian, cost */
     VIO_PHASE_MARGINALIZE,
     VIO_PHASE_MSCKF_UPDATE,
     VIO_PHASE_RELOC_SEARCH,

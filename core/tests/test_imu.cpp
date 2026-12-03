@@ -568,7 +568,7 @@ static ViResult run_vi_case(const ViCase &vc, bool noisy, unsigned seed = 5, flo
     vio_opcount_reset();
     ba_solve(&P, &st, &arena, &opt, &res.rep);
     res.ops = 0;
-    for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_IMU; ph++) {
+    for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++) {
         const VioOpCount &o = vio_opcount_table()[ph];
         res.ops += (double)(o.mul + o.add);
     }
@@ -586,7 +586,7 @@ static ViResult run_vi_case(const ViCase &vc, bool noisy, unsigned seed = 5, flo
                 res.e0.bg, res.e1.bg);
     if (vio_opcount_enabled() && rep.iterations > 0) {
         std::printf("   ops (mul+add) per iteration:");
-        for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_IMU; ph++) {
+        for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++) {
             const VioOpCount &o = vio_opcount_table()[ph];
             if (o.mul + o.add) std::printf(" %s %.0fk", vio_phase_name(ph), (o.mul + o.add) / 1e3 / rep.iterations);
         }
@@ -637,6 +637,590 @@ static void test_vi_ba()
     }
 }
 
+// ---- 5. marginalization prior -----------------------------------------------------------
+// Window without keyframe `drop` (= 0 here): keyframes renumbered, points hosted in it and
+// IMU factors touching it removed (no re-hosting, so nothing is counted twice).
+struct SubWindow {
+    std::vector<uint8_t> host, okf;
+    std::vector<float> px, py, ou, ov, rho;
+    std::vector<int32_t> begin;
+    std::vector<ImuFactor> imu;
+    std::vector<int> point_of;  // original point index
+};
+static SubWindow drop_first_kf(const ViWindow &w, const std::vector<float> &rho)
+{
+    SubWindow sw;
+    sw.begin.push_back(0);
+    for (size_t p = 0; p < w.host.size(); p++) {
+        if (w.host[p] == 0) continue;
+        sw.host.push_back((uint8_t)(w.host[p] - 1));
+        sw.px.push_back(w.px[p]);
+        sw.py.push_back(w.py[p]);
+        sw.rho.push_back(rho[p]);
+        for (int k = w.begin[p]; k < w.begin[p + 1]; k++) {
+            sw.okf.push_back((uint8_t)(w.okf[k] - 1));
+            sw.ou.push_back(w.ou[k]);
+            sw.ov.push_back(w.ov[k]);
+        }
+        sw.begin.push_back((int32_t)sw.okf.size());
+        sw.point_of.push_back((int)p);
+    }
+    for (const ImuFactor &f : w.imu) {
+        if (f.kf_i == 0 || f.kf_j == 0) continue;
+        ImuFactor g = f;
+        g.kf_i--, g.kf_j--;
+        sw.imu.push_back(g);
+    }
+    return sw;
+}
+
+static void test_marginalization()
+{
+    for (int shared = 0; shared <= 1; shared++)
+        for (int clean = 0; clean <= 1; clean++) {
+            const ViWindow w = make_vi_window(1.0 / 460, 1.0, 5);
+            BaProblem P = problem_of(w, true);
+            P.imu_shared_bias = shared;
+            BaState st;
+            std::memset(&st, 0, sizeof(st));
+            std::vector<float> rho(w.rho_true);
+            for (int k = 0; k < w.nkf; k++) {
+                for (int i = 0; i < 9; i++) st.R[k][i] = (float)w.truth[k].R[i];
+                for (int i = 0; i < 3; i++) {
+                    st.t[k][i] = (float)w.truth[k].t[i];
+                    st.v[k][i] = (float)w.truth[k].v[i];
+                }
+            }
+            st.inv_depth = rho.data();
+            std::vector<unsigned char> mem(4 << 20);
+            VioArena arena;
+            vio_arena_init(&arena, mem.data(), mem.size());
+            BaOptions opt;
+            ba_default_options(&opt);
+            opt.max_iterations = 100;
+            BaReport rep;
+            ba_solve(&P, &st, &arena, &opt, &rep);
+            static BaPrior prior;
+            BaMargOptions mo;
+            ba_marg_default_options(&mo);
+            mo.clean = clean;
+            BaMargReport mr;
+            vio_opcount_reset();
+            ba_marginalize(&P, &st, &opt, 0, &mo, &prior, &arena, &mr);
+            const VioOpCount om = vio_opcount_table()[VIO_PHASE_MARGINALIZE];
+            CHECK(mr.status == 0, "marginalization failed (%d)", mr.status);
+            for (int i = 0; i < prior.num_kf; i++) prior.kf[i]--;  // renumber for the sub-window
+            const SubWindow sw = drop_first_kf(w, rho);
+            BaProblem Q = P;
+            Q.num_kf = w.nkf - 1;
+            Q.num_points = (int)sw.host.size();
+            Q.num_obs = (int)sw.okf.size();
+            Q.point_host = sw.host.data();
+            Q.point_x = sw.px.data();
+            Q.point_y = sw.py.data();
+            Q.point_obs_begin = sw.begin.data();
+            Q.obs_kf = sw.okf.data();
+            Q.obs_u = sw.ou.data();
+            Q.obs_v = sw.ov.data();
+            Q.num_imu = (int)sw.imu.size();
+            Q.imu = sw.imu.data();
+            Q.prior = &prior;
+            // cost of the reduced problem at the full-window optimum, for two gauge keyframes
+            // (the prior is defined on world-frame increments: must not depend on the gauge)
+            auto restricted = [&](BaState &s2, std::vector<float> &rho2, int fixed, float pert) {
+                std::memset(&s2, 0, sizeof(s2));
+                rho2 = sw.rho;
+                for (int k = 0; k + 1 < w.nkf; k++) {
+                    std::memcpy(s2.R[k], st.R[k + 1], sizeof(float) * 9);
+                    for (int i = 0; i < 3; i++) {
+                        s2.t[k][i] = st.t[k + 1][i] + (k != fixed ? pert * (float)(i + 1) : 0.0f);
+                        s2.v[k][i] = st.v[k + 1][i] + 2 * pert;
+                        s2.ba[k][i] = st.ba[k + 1][i];
+                        s2.bg[k][i] = st.bg[k + 1][i];
+                    }
+                }
+                for (auto &r : rho2) r *= 1.0f + 5 * pert;
+                s2.inv_depth = rho2.data();
+            };
+            float cost_at[2] = {0, 0};
+            for (int g = 0; g < 2; g++) {
+                BaState s2;
+                std::vector<float> rho2;
+                restricted(s2, rho2, 5 * g, 0.0f);
+                BaOptions o2 = opt;
+                o2.fixed_kf = 5 * g;
+                o2.max_iterations = 0;
+                BaReport r2;
+                ba_solve(&Q, &s2, &arena, &o2, &r2);
+                cost_at[g] = r2.initial_sse;
+            }
+            CHECK(std::fabs(cost_at[0] - cost_at[1]) <= 1e-5f * cost_at[0], "prior cost depends on the gauge: %g vs %g",
+                  cost_at[0], cost_at[1]);
+            // the same perturbation on the full window, as a yardstick for the flat directions
+            double full_dp = 0;
+            {
+                BaState s3 = st;
+                std::vector<float> rho3(rho);
+                for (int k = 1; k < w.nkf; k++)
+                    for (int i = 0; i < 3; i++) {
+                        s3.t[k][i] += 0.01f * (float)(i + 1);
+                        s3.v[k][i] += 0.02f;
+                    }
+                for (auto &r : rho3) r *= 1.05f;
+                s3.inv_depth = rho3.data();
+                BaReport r3;
+                ba_solve(&P, &s3, &arena, &opt, &r3);
+                for (int k = 1; k < w.nkf; k++)
+                    for (int i = 0; i < 3; i++) full_dp = std::fmax(full_dp, std::fabs(s3.t[k][i] - st.t[k][i]));
+            }
+            for (int fixed = 0; fixed <= 5; fixed += 5) {
+                BaState s2;
+                std::vector<float> rho2;
+                restricted(s2, rho2, fixed, 0.01f);
+                BaOptions o2 = opt;
+                o2.fixed_kf = fixed;
+                if (const char *e = std::getenv("VIO_TEST_FTOL")) o2.function_tolerance = (float)std::atof(e);
+                BaReport r2;
+                ba_solve(&Q, &s2, &arena, &o2, &r2);
+                double dp = 0, dr = 0;
+                for (int k = 0; k + 1 < w.nkf; k++) {
+                    for (int i = 0; i < 3; i++) dp = std::fmax(dp, std::fabs(s2.t[k][i] - st.t[k + 1][i]));
+                    double A[9], B[9];
+                    for (int i = 0; i < 9; i++) A[i] = s2.R[k][i], B[i] = st.R[k + 1][i];
+                    dr = std::fmax(dr, rot_angle(A, B));
+                }
+                std::printf("marginalization (%s bias, clean %d, gauge KF %d): dim %d rank %d (neg %d, scaled lambda "
+                            "%.1e..%.1e), %.0f kops; cost at optimum %.3f (gauge 5: %.3f), re-solve %d iters -> %.3f; "
+                            "|dt| %.1e (full window: %.1e) |dR| %.1e\n",
+                            shared ? "shared" : "per-KF", clean, fixed, mr.dim, mr.rank, mr.negative, mr.lambda_min,
+                            mr.lambda_max, (om.mul + om.add) / 1000.0, cost_at[0], cost_at[1], r2.iterations,
+                            r2.final_sse, dp, full_dp, dr);
+                CHECK(r2.status == BA_CONVERGED_FUNCTION || r2.status == BA_CONVERGED_GRADIENT,
+                      "re-solve with prior did not converge");
+                CHECK(r2.final_sse <= cost_at[0] * (1 + 2e-5f), "full-window optimum not optimal with the prior");
+                // float32 information-form prior: the weakest direction (scale / velocity / accel
+                // bias, information ~20 against entries ~1e6) is at the rounding floor of the
+                // Schur complement, so the re-solve may settle a few mm away along it at the
+                // same cost (reports/E3.md); bounded here, quantified by the sequence test
+                CHECK(dp < 0.03 && dr < 2e-4, "re-solve far from the full-window optimum");
+            }
+        }
+}
+
+// ---- 6. sliding window over a synthetic sequence -----------------------------------------
+struct SeqCfg {
+    const char *name;
+    int prior;   // 0: no marginalization (information of the oldest keyframe dropped)
+    int clean;   // BaMargOptions.clean
+    int shared;  // BaProblem.imu_shared_bias
+    ImuNoise est;
+    int rehost = 0;  // points hosted in the marginalized keyframe: 0 VINS (marginalized, then
+                     // re-hosted with their remaining observations: those count twice),
+                     // 1 marginalized and dropped, 2 surviving points are not marginalized
+                     // but re-hosted (only their observation in the dropped keyframe is lost)
+};
+struct SeqStats {
+    double pos_rmse = 0, pos_max = 0, pos_end = 0, rot_rmse = 0, vel_rmse = 0, ba_end = 0, bg_end = 0;
+    double newest_pos_rmse = 0, iters = 0, ba_kops = 0, marg_kops = 0;
+    int windows = 0, nonconv = 0, ldlt_fail = 0, marg_fail = 0;
+};
+struct SeqPoint {
+    std::vector<int> kf;  // observing keyframes, increasing (first = original host)
+    std::vector<float> u, v;
+    double Xw[3];         // truth
+    bool has_est = false;
+    bool dead = false;  // marginalized with its host (no_rehost)
+    double Xe[3];         // estimate (world)
+    float depth_init;     // initial depth along the first host's ray (truth x noise)
+};
+static void body_from_cam(const float *Rcw, const float *tcw, const double *Rbc, const double *pbc, double *Rwb,
+                          double *pwb)
+{
+    double Rwc[9], pwc[3];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) Rwc[3 * i + j] = Rcw[3 * j + i];
+    for (int i = 0; i < 3; i++) pwc[i] = -(Rwc[3 * i] * tcw[0] + Rwc[3 * i + 1] * tcw[1] + Rwc[3 * i + 2] * tcw[2]);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            Rwb[3 * i + j] = Rwc[3 * i] * Rbc[3 * j] + Rwc[3 * i + 1] * Rbc[3 * j + 1] + Rwc[3 * i + 2] * Rbc[3 * j + 2];
+    double rp[3];
+    imu::mv(Rwb, pbc, rp);
+    for (int i = 0; i < 3; i++) pwb[i] = pwc[i] - rp[i];
+}
+
+static SeqStats run_sequence(const SeqCfg &cfg, double duration, unsigned seed)
+{
+    SeqStats st;
+    double Rbc[9], pbc[3];
+    make_extrinsic(Rbc, pbc);
+    const double t0 = 4.0, dkf = 0.25;
+    const int W = 11, nk = (int)std::lround(duration / dkf) + 1, ppk = 15;
+    std::vector<KfD> truth;
+    for (int k = 0; k < nk; k++) truth.push_back(kf_at(t0 + k * dkf, Rbc, pbc, kBa, kBg));
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> U(-1, 1);
+    std::normal_distribution<double> N(0, 1);
+    const double pix = 1.0 / 460;
+    // landmarks: ppk new points per keyframe, seen by up to 7 following keyframes
+    std::vector<SeqPoint> pts;
+    for (int h = 0; h < nk; h++)
+        for (int q = 0; q < ppk; q++) {
+            SeqPoint sp;
+            const double depth = 2 + 3 * (U(rng) + 1) * 0.5, bx = 0.5 * U(rng), by = 0.4 * U(rng);
+            const KfD &H = truth[h];
+            const double Xc[3] = {bx * depth, by * depth, depth};
+            for (int i = 0; i < 3; i++)
+                sp.Xw[i] = H.R[i] * (Xc[0] - H.t[0]) + H.R[3 + i] * (Xc[1] - H.t[1]) + H.R[6 + i] * (Xc[2] - H.t[2]);
+            sp.kf.push_back(h);
+            sp.u.push_back((float)(bx + pix * N(rng)));
+            sp.v.push_back((float)(by + pix * N(rng)));
+            for (int t = h + 1; t < nk && t <= h + 7; t++) {
+                const KfD &C = truth[t];
+                double X[3];
+                imu::mv(C.R, sp.Xw, X);
+                for (int i = 0; i < 3; i++) X[i] += C.t[i];
+                if (X[2] < 0.5 || std::fabs(X[0] / X[2]) > 0.8 || std::fabs(X[1] / X[2]) > 0.6) continue;
+                sp.kf.push_back(t);
+                sp.u.push_back((float)(X[0] / X[2] + pix * N(rng)));
+                sp.v.push_back((float)(X[1] / X[2] + pix * N(rng)));
+            }
+            sp.depth_init = (float)(depth * (1 + 0.1 * U(rng)));
+            if (sp.kf.size() > 1) pts.push_back(sp);
+        }
+    // estimates
+    std::vector<float> eR(9 * nk), et(3 * nk), ev(3 * nk), eba(3 * nk, 0.0f), ebg(3 * nk, 0.0f);
+    for (int k = 0; k < W; k++) {  // initialization: perturbed truth, keyframe 0 exact (gauge)
+        double R[9];
+        std::memcpy(R, truth[k].R, sizeof(R));
+        double t[3] = {truth[k].t[0], truth[k].t[1], truth[k].t[2]};
+        if (k > 0) {
+            const double dw[3] = {0.005 * U(rng), 0.005 * U(rng), 0.005 * U(rng)};
+            double E[9];
+            imu::so3_exp(dw, E);
+            imu::mm(E, truth[k].R, R);
+            for (int i = 0; i < 3; i++) t[i] += 0.02 * U(rng);
+        }
+        for (int i = 0; i < 9; i++) eR[9 * k + i] = (float)R[i];
+        for (int i = 0; i < 3; i++) {
+            et[3 * k + i] = (float)t[i];
+            ev[3 * k + i] = (float)(truth[k].v[i] + 0.05 * U(rng));
+        }
+    }
+    // IMU factors between consecutive keyframes, preintegrated with the bias estimate at the
+    // time the later keyframe is created (zero for the initial window)
+    std::vector<ImuFactor> imu(nk);
+    const ImuNoise saved = kNoise;
+    kNoise = cfg.est;
+    auto make_imu = [&](int k) {  // factor (k, k+1)
+        PreD tmp;
+        float ba[3], bg[3];
+        double dba[3], dbg[3];
+        for (int i = 0; i < 3; i++) ba[i] = eba[3 * k + i], bg[i] = ebg[3 * k + i], dba[i] = ba[i], dbg[i] = bg[i];
+        imu[k].kf_i = k;
+        imu[k].kf_j = k + 1;
+        integrate(t0 + k * dkf, dkf, dba, dbg, tmp, &imu[k].pre, 1.0, seed * 1000 + k);
+        imu_preint_finalize(&imu[k].pre);
+    };
+    for (int k = 0; k + 1 < W; k++) make_imu(k);
+    static BaPrior prior, next_prior;  // kf[] hold global keyframe ids between windows
+    prior.num_kf = 0;
+    std::vector<unsigned char> mem(4 << 20);
+    double se_pos = 0, se_rot = 0, se_vel = 0, se_new = 0;
+    int nfinal = 0;
+    auto kf_err = [&](int k, double &dp, double &dr, double &dv) {
+        double c_est[3], c_true[3], R[9];
+        for (int i = 0; i < 9; i++) R[i] = eR[9 * k + i];
+        for (int i = 0; i < 3; i++) {
+            c_est[i] = -(R[i] * et[3 * k] + R[3 + i] * et[3 * k + 1] + R[6 + i] * et[3 * k + 2]);
+            c_true[i] = -(truth[k].R[i] * truth[k].t[0] + truth[k].R[3 + i] * truth[k].t[1] +
+                          truth[k].R[6 + i] * truth[k].t[2]);
+        }
+        dp = std::sqrt((c_est[0] - c_true[0]) * (c_est[0] - c_true[0]) + (c_est[1] - c_true[1]) * (c_est[1] - c_true[1]) +
+                       (c_est[2] - c_true[2]) * (c_est[2] - c_true[2]));
+        dr = rot_angle(R, truth[k].R);
+        dv = std::sqrt((ev[3 * k] - truth[k].v[0]) * (ev[3 * k] - truth[k].v[0]) +
+                       (ev[3 * k + 1] - truth[k].v[1]) * (ev[3 * k + 1] - truth[k].v[1]) +
+                       (ev[3 * k + 2] - truth[k].v[2]) * (ev[3 * k + 2] - truth[k].v[2]));
+    };
+    auto finalize_kf = [&](int k) {
+        double dp, dr, dv;
+        kf_err(k, dp, dr, dv);
+        se_pos += dp * dp, se_rot += dr * dr, se_vel += dv * dv;
+        st.pos_max = std::fmax(st.pos_max, dp);
+        st.pos_end = dp;
+        nfinal++;
+    };
+    for (int a = 0; a + W <= nk; a++) {
+        // ---- problem of window [a, a + W)
+        std::vector<uint8_t> host, okf;
+        std::vector<float> px, py, ou, ov, rho;
+        std::vector<int32_t> begin(1, 0);
+        std::vector<int> pidx;
+        for (size_t p = 0; p < pts.size(); p++) {
+            const SeqPoint &sp = pts[p];
+            if (sp.dead) continue;
+            int first = -1, cnt = 0;
+            for (size_t o = 0; o < sp.kf.size(); o++)
+                if (sp.kf[o] >= a && sp.kf[o] < a + W) {
+                    if (first < 0) first = (int)o;
+                    cnt++;
+                }
+            if (cnt < 2) continue;
+            const int h = sp.kf[first];
+            float r;
+            if (sp.has_est) {  // re-hosted: inverse depth from the estimated point
+                double X[3];
+                for (int i = 0; i < 3; i++)
+                    X[i] = eR[9 * h + 3 * i] * sp.Xe[0] + eR[9 * h + 3 * i + 1] * sp.Xe[1] + eR[9 * h + 3 * i + 2] * sp.Xe[2] +
+                           et[3 * h + i];
+                r = X[2] > 0.1 ? (float)(1.0 / X[2]) : 0.5f;
+            } else {
+                r = 1.0f / sp.depth_init;
+            }
+            host.push_back((uint8_t)(h - a));
+            px.push_back(sp.u[first]);
+            py.push_back(sp.v[first]);
+            rho.push_back(r);
+            for (size_t o = first + 1; o < sp.kf.size(); o++) {
+                if (sp.kf[o] >= a + W) break;
+                okf.push_back((uint8_t)(sp.kf[o] - a));
+                ou.push_back(sp.u[o]);
+                ov.push_back(sp.v[o]);
+            }
+            begin.push_back((int32_t)okf.size());
+            pidx.push_back((int)p);
+        }
+        std::vector<ImuFactor> wimu;
+        for (int k = a; k + 1 < a + W; k++) {
+            ImuFactor f = imu[k];
+            f.kf_i -= a, f.kf_j -= a;
+            wimu.push_back(f);
+        }
+        BaProblem P;
+        std::memset(&P, 0, sizeof(P));
+        P.num_kf = W;
+        P.num_points = (int)host.size();
+        P.num_obs = (int)okf.size();
+        P.point_host = host.data();
+        P.point_x = px.data();
+        P.point_y = py.data();
+        P.point_obs_begin = begin.data();
+        P.obs_kf = okf.data();
+        P.obs_u = ou.data();
+        P.obs_v = ov.data();
+        P.num_imu = (int)wimu.size();
+        P.imu = wimu.data();
+        for (int i = 0; i < 3; i++) P.gravity[i] = (float)kG[i];
+        for (int i = 0; i < 9; i++) P.R_bc[i] = (float)Rbc[i];
+        for (int i = 0; i < 3; i++) P.p_bc[i] = (float)pbc[i];
+        P.vision_weight = 460.0f / 1.5f;
+        P.imu_shared_bias = cfg.shared;
+        if (cfg.prior && prior.num_kf > 0) {
+            for (int i = 0; i < prior.num_kf; i++) prior.kf[i] -= a;  // global -> window
+            P.prior = &prior;
+        }
+        BaState S;
+        std::memset(&S, 0, sizeof(S));
+        for (int k = 0; k < W; k++) {
+            std::memcpy(S.R[k], &eR[9 * (a + k)], sizeof(float) * 9);
+            std::memcpy(S.t[k], &et[3 * (a + k)], sizeof(float) * 3);
+            std::memcpy(S.v[k], &ev[3 * (a + k)], sizeof(float) * 3);
+            std::memcpy(S.ba[k], &eba[3 * (a + k)], sizeof(float) * 3);
+            std::memcpy(S.bg[k], &ebg[3 * (a + k)], sizeof(float) * 3);
+        }
+        S.inv_depth = rho.data();
+        VioArena arena;
+        vio_arena_init(&arena, mem.data(), mem.size());
+        BaOptions opt;
+        ba_default_options(&opt);
+        opt.max_iterations = 30;
+        BaReport rep;
+        vio_opcount_reset();
+        ba_solve(&P, &S, &arena, &opt, &rep);
+        double ops = 0;
+        for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
+            ops += (double)(vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add);
+        st.ba_kops += ops / 1000;
+        st.windows++;
+        st.iters += rep.iterations;
+        st.ldlt_fail += rep.ldlt_failures;
+        st.nonconv += (rep.status == BA_CONVERGED_FUNCTION || rep.status == BA_CONVERGED_GRADIENT) ? 0 : 1;
+        for (int k = 0; k < W; k++) {
+            std::memcpy(&eR[9 * (a + k)], S.R[k], sizeof(float) * 9);
+            std::memcpy(&et[3 * (a + k)], S.t[k], sizeof(float) * 3);
+            std::memcpy(&ev[3 * (a + k)], S.v[k], sizeof(float) * 3);
+            std::memcpy(&eba[3 * (a + k)], S.ba[k], sizeof(float) * 3);
+            std::memcpy(&ebg[3 * (a + k)], S.bg[k], sizeof(float) * 3);
+        }
+        for (size_t q = 0; q < pidx.size(); q++) {  // estimated world points
+            SeqPoint &sp = pts[pidx[q]];
+            const int h = a + host[q];
+            const double d = 1.0 / std::fmax(rho[q], 1e-3f);
+            const double Xc[3] = {px[q] * d, py[q] * d, d};
+            for (int i = 0; i < 3; i++)
+                sp.Xe[i] = eR[9 * h + i] * (Xc[0] - et[3 * h]) + eR[9 * h + 3 + i] * (Xc[1] - et[3 * h + 1]) +
+                           eR[9 * h + 6 + i] * (Xc[2] - et[3 * h + 2]);
+            sp.has_est = true;
+        }
+        {
+            double dp, dr, dv;
+            kf_err(a + W - 1, dp, dr, dv);
+            se_new += dp * dp;
+        }
+        if (a + W == nk) {  // last window: everything is final
+            for (int k = a; k < nk; k++) finalize_kf(k);
+            break;
+        }
+        // ---- marginalize the oldest keyframe, slide
+        if (cfg.prior) {
+            // the prior must be in window numbering for ba_marginalize, as in P
+            BaMargOptions mo;
+            ba_marg_default_options(&mo);
+            mo.clean = cfg.clean;
+            BaMargReport mr;
+            vio_opcount_reset();
+            // rehost 2: points that will be re-hosted in the next window stay out of the prior
+            std::vector<uint8_t> mh, mk;
+            std::vector<float> mx, my, mu, mv, mr_;
+            std::vector<int32_t> mb(1, 0);
+            BaProblem PM = P;
+            if (cfg.rehost == 2) {
+                for (size_t q = 0; q < pidx.size(); q++) {
+                    const SeqPoint &sp = pts[pidx[q]];
+                    int next = 0;
+                    for (int kk : sp.kf) next += (kk > a && kk <= a + W) ? 1 : 0;
+                    if (host[q] == 0 && next >= 2) continue;  // survives
+                    mh.push_back(host[q]);
+                    mx.push_back(px[q]);
+                    my.push_back(py[q]);
+                    mr_.push_back(S.inv_depth[q]);
+                    for (int o = begin[q]; o < begin[q + 1]; o++) {
+                        mk.push_back(okf[o]);
+                        mu.push_back(ou[o]);
+                        mv.push_back(ov[o]);
+                    }
+                    mb.push_back((int32_t)mk.size());
+                }
+                PM.num_points = (int)mh.size();
+                PM.num_obs = (int)mk.size();
+                PM.point_host = mh.data();
+                PM.point_x = mx.data();
+                PM.point_y = my.data();
+                PM.point_obs_begin = mb.data();
+                PM.obs_kf = mk.data();
+                PM.obs_u = mu.data();
+                PM.obs_v = mv.data();
+            }
+            BaState SM = S;
+            if (cfg.rehost == 2) SM.inv_depth = mr_.data();
+            ba_marginalize(&PM, &SM, &opt, 0, &mo, &next_prior, &arena, &mr);
+            st.marg_kops += (double)(vio_opcount_table()[VIO_PHASE_MARGINALIZE].mul +
+                                     vio_opcount_table()[VIO_PHASE_MARGINALIZE].add) / 1000;
+            if (mr.status != 0) {
+                st.marg_fail++;
+                next_prior.num_kf = 0;
+            }
+            for (int i = 0; i < next_prior.num_kf; i++) next_prior.kf[i] += a;  // window -> global
+            if (cfg.shared) ba_prior_bias_walk(&next_prior, (float)dkf, cfg.est.acc_w, cfg.est.gyr_w);
+            std::memcpy(&prior, &next_prior, sizeof(BaPrior));
+        }
+        if (cfg.rehost == 1 && cfg.prior)
+            for (size_t q = 0; q < pidx.size(); q++)
+                if (host[q] == 0) pts[pidx[q]].dead = true;
+        finalize_kf(a);
+        // ---- new keyframe a + W: IMU factor with the current bias, state by IMU propagation
+        const int j = a + W, i0 = j - 1;
+        make_imu(i0);
+        const ImuPreint &pre = imu[i0].pre;
+        double Rwb[9], pwb[3], Rj[9], pj[3], vj[3];
+        body_from_cam(&eR[9 * i0], &et[3 * i0], Rbc, pbc, Rwb, pwb);
+        double dR[9], dv[3], dp[3], Rdv[3], Rdp[3];
+        for (int q = 0; q < 9; q++) dR[q] = pre.dR[q];
+        for (int q = 0; q < 3; q++) dv[q] = pre.dv[q], dp[q] = pre.dp[q];
+        imu::mm(Rwb, dR, Rj);
+        imu::mv(Rwb, dv, Rdv);
+        imu::mv(Rwb, dp, Rdp);
+        const double T = pre.dt;
+        for (int q = 0; q < 3; q++) {
+            vj[q] = ev[3 * i0 + q] - kG[q] * T + Rdv[q];
+            pj[q] = pwb[q] + ev[3 * i0 + q] * T - 0.5 * kG[q] * T * T + Rdp[q];
+        }
+        double Rcw[9], tcw[3];
+        cam_from_body(Rj, pj, Rbc, pbc, Rcw, tcw);
+        for (int q = 0; q < 9; q++) eR[9 * j + q] = (float)Rcw[q];
+        for (int q = 0; q < 3; q++) {
+            et[3 * j + q] = (float)tcw[q];
+            ev[3 * j + q] = (float)vj[q];
+            eba[3 * j + q] = eba[3 * i0 + q];
+            ebg[3 * j + q] = ebg[3 * i0 + q];
+        }
+    }
+    kNoise = saved;
+    st.pos_rmse = std::sqrt(se_pos / nfinal);
+    st.rot_rmse = std::sqrt(se_rot / nfinal);
+    st.vel_rmse = std::sqrt(se_vel / nfinal);
+    st.newest_pos_rmse = std::sqrt(se_new / st.windows);
+    for (int i = 0; i < 3; i++) {
+        st.ba_end = std::fmax(st.ba_end, std::fabs(eba[3 * (nk - 1) + i] - kBa[i]));
+        st.bg_end = std::fmax(st.bg_end, std::fabs(ebg[3 * (nk - 1) + i] - kBg[i]));
+    }
+    st.iters /= st.windows;
+    st.ba_kops /= st.windows;
+    if (st.windows > 1) st.marg_kops /= (st.windows - 1);
+    return st;
+}
+
+static void test_sliding_window()
+{
+    double duration = 15.0;
+    int seeds = 1;
+    if (const char *e = std::getenv("VIO_TEST_SEQ_SECONDS")) duration = std::atof(e);
+    if (const char *e = std::getenv("VIO_TEST_SEQ_SEEDS")) seeds = std::atoi(e);
+    const SeqCfg cfgs[] = {
+        {"no prior", 0, 0, 1, kNoise},
+        {"prior raw", 1, 0, 1, kNoise},
+        {"prior eigen-clean", 1, 1, 1, kNoise},
+        {"prior raw, datasheet", 1, 0, 1, kSim},
+        {"prior raw, per-KF bias", 1, 0, 0, kNoise},
+        {"prior raw, drop hosted", 1, 0, 1, kNoise, 1},
+        {"prior raw, re-host unmarg.", 1, 0, 1, kNoise, 2},
+        {"prior raw, datasheet, drop", 1, 0, 1, kSim, 1},
+        {"prior raw, datasheet, unmarg.", 1, 0, 1, kSim, 2},
+    };
+    const int nc = (int)(sizeof(cfgs) / sizeof(cfgs[0]));
+    std::vector<SeqStats> mean(nc);
+    for (int c = 0; c < nc; c++) {
+        SeqStats m;
+        for (int sd = 0; sd < seeds; sd++) {
+            const SeqStats r = run_sequence(cfgs[c], duration, 300 + sd);
+            m.pos_rmse += r.pos_rmse / seeds;
+            m.pos_max = std::fmax(m.pos_max, r.pos_max);
+            m.pos_end += r.pos_end / seeds;
+            m.rot_rmse += r.rot_rmse / seeds;
+            m.vel_rmse += r.vel_rmse / seeds;
+            m.newest_pos_rmse += r.newest_pos_rmse / seeds;
+            m.ba_end += r.ba_end / seeds;
+            m.bg_end += r.bg_end / seeds;
+            m.iters += r.iters / seeds;
+            m.ba_kops += r.ba_kops / seeds;
+            m.marg_kops += r.marg_kops / seeds;
+            m.windows += r.windows;
+            m.nonconv += r.nonconv;
+            m.ldlt_fail += r.ldlt_fail;
+            m.marg_fail += r.marg_fail;
+        }
+        mean[c] = m;
+        std::printf("sequence %4.0f s x %d seeds, %-24s: pos RMSE %.3f m (max %.3f, end %.3f, newest %.3f), rot %.4f rad, "
+                    "vel %.3f m/s, end |ba| %.3f |bg| %.4f; iters %.1f, nonconv %d/%d, LDLT fail %d, marg fail %d",
+                    duration, seeds, cfgs[c].name, m.pos_rmse, m.pos_max, m.pos_end, m.newest_pos_rmse, m.rot_rmse,
+                    m.vel_rmse, m.ba_end, m.bg_end, m.iters, m.nonconv, m.windows, m.ldlt_fail, m.marg_fail);
+        if (vio_opcount_enabled()) std::printf(", BA %.0f kops/window, marg %.0f kops", m.ba_kops, m.marg_kops);
+        std::printf("\n");
+    }
+    CHECK(mean[1].pos_rmse < mean[0].pos_rmse, "marginalization prior does not improve the trajectory");
+    CHECK(mean[1].marg_fail == 0 && mean[2].marg_fail == 0, "marginalization failed in the sequence");
+}
+
 // ba_estimate_ops in visual-inertial mode must match the op-count build exactly (no point
 // at its bound, no LDL^T failure, no gradient stop: three full passes from a perturbed
 // start). Layouts, gauge keyframe, Huber, vision weight and reuse are varied.
@@ -681,7 +1265,7 @@ static void test_vi_opmodel()
                             vio_opcount_reset();
                             ba_solve(&P, &st, &arena, &opt, &rep);
                             unsigned long long meas = 0;
-                            for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_IMU; ph++)
+                            for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
                                 meas += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
                             checked++;
                             // exact; an upper bound when points were clamped (active bound skips work)
@@ -695,6 +1279,90 @@ static void test_vi_opmodel()
                                             rep.iterations, rep.clamped);
                             }
                         }
+    // with a marginalization prior: window without its first keyframe (test 5 setup)
+    {
+        BaProblem P = problem_of(w, true);
+        for (int shared = 0; shared <= 1; shared++) {
+            P.imu_shared_bias = shared;
+            BaState st;
+            std::memset(&st, 0, sizeof(st));
+            std::vector<float> rho(w.rho_true);
+            for (int k = 0; k < w.nkf; k++) {
+                for (int i = 0; i < 9; i++) st.R[k][i] = (float)w.truth[k].R[i];
+                for (int i = 0; i < 3; i++) st.t[k][i] = (float)w.truth[k].t[i], st.v[k][i] = (float)w.truth[k].v[i];
+            }
+            st.inv_depth = rho.data();
+            std::vector<unsigned char> mem(4 << 20);
+            VioArena arena;
+            vio_arena_init(&arena, mem.data(), mem.size());
+            BaOptions opt;
+            ba_default_options(&opt);
+            BaReport rep;
+            ba_solve(&P, &st, &arena, &opt, &rep);
+            static BaPrior prior;
+            BaMargOptions mo;
+            ba_marg_default_options(&mo);
+            BaMargReport mr;
+            ba_marginalize(&P, &st, &opt, 0, &mo, &prior, &arena, &mr);
+            for (int i = 0; i < prior.num_kf; i++) prior.kf[i]--;
+            const SubWindow sw = drop_first_kf(w, rho);
+            BaProblem Q = P;
+            Q.num_kf = w.nkf - 1;
+            Q.num_points = (int)sw.host.size();
+            Q.num_obs = (int)sw.okf.size();
+            Q.point_host = sw.host.data();
+            Q.point_x = sw.px.data();
+            Q.point_y = sw.py.data();
+            Q.point_obs_begin = sw.begin.data();
+            Q.obs_kf = sw.okf.data();
+            Q.obs_u = sw.ou.data();
+            Q.obs_v = sw.ov.data();
+            Q.num_imu = (int)sw.imu.size();
+            Q.imu = sw.imu.data();
+            Q.prior = &prior;
+            for (int dense = 0; dense <= 1; dense++)
+                for (int fixed = 0; fixed <= 9; fixed += 9)
+                    for (int reuse = 0; reuse <= 1; reuse++) {
+                        BaState s2;
+                        std::memset(&s2, 0, sizeof(s2));
+                        std::vector<float> rho2(sw.rho);
+                        for (int k = 0; k + 1 < w.nkf; k++) {
+                            std::memcpy(s2.R[k], st.R[k + 1], sizeof(float) * 9);
+                            for (int i = 0; i < 3; i++) {
+                                s2.t[k][i] = st.t[k + 1][i] + (k != fixed ? 0.01f * (i + 1) : 0.0f);
+                                s2.v[k][i] = st.v[k + 1][i] + 0.02f;
+                                s2.ba[k][i] = st.ba[k + 1][i];
+                                s2.bg[k][i] = st.bg[k + 1][i];
+                            }
+                        }
+                        s2.inv_depth = rho2.data();
+                        BaOptions o2;
+                        ba_default_options(&o2);
+                        o2.max_iterations = 3;
+                        o2.fixed_kf = fixed;
+                        o2.vi_dense = dense;
+                        o2.reuse_linearization = reuse;
+                        o2.model_stop = 0;
+                        o2.function_tolerance = 0.0f;
+                        BaReport r2;
+                        vio_opcount_reset();
+                        ba_solve(&Q, &s2, &arena, &o2, &r2);
+                        unsigned long long meas = 0;
+                        for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
+                            meas += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
+                        checked++;
+                        const bool ok = r2.clamped ? meas <= r2.est_ops : meas == r2.est_ops;
+                        exact += (meas == r2.est_ops) ? 1 : 0;
+                        if (!ok || r2.status < 0 || r2.ldlt_failures) {
+                            bad++;
+                            std::printf("   op model with prior: shared %d dense %d fixed %d reuse %d: est %lu measured %llu "
+                                        "(status %d, iters %d, clamped %d)\n",
+                                        shared, dense, fixed, reuse, r2.est_ops, meas, r2.status, r2.iterations,
+                                        r2.clamped);
+                        }
+                    }
+        }
+    }
     std::printf("VI op model: %d / %d configurations exact, %d upper bound (clamped points), %d wrong\n", exact, checked,
                 checked - exact - bad, bad);
     CHECK(bad == 0, "VI op model not exact");
@@ -792,6 +1460,8 @@ int main(int argc, char **argv)
     test_factor_jacobians();
     test_vi_ba();
     test_vi_opmodel();
+    test_marginalization();
+    test_sliding_window();
     report_preint_ops();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;

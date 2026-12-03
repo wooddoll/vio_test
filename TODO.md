@@ -39,13 +39,15 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] preintegration 공분산 전파 블록 구조: 샘플당 3301 → 1725 mul+add, 결과 비트 동일
 - [ ] 단일 윈도우는 스케일/속도/ba가 약하게 관측됨(30 시드 평균 최대 위치 오차 0.13 m, 모두 cost < 참값 cost). 4단계 prior로 연속 윈도우에서 얼마나 줄어드는지 측정
 
-**4단계: marginalization**
-- [ ] 정책: 가장 오래된 KF / 두 번째 최신 KF 소거(VINS식), FEJ prior
-- [ ] 공유 bias의 prior: 윈도우가 밀릴 때 bias random walk σ_w²·Δt를 prior 공분산에 더함. 연속 윈도우 합성 테스트(3단계 단일 윈도우 오차와 비교)
-- [ ] (내 제안) prior 형태 비교: (a) VINS식 고유값 절단 정보 행렬 vs (b) square-root marginalization(QR로 `J_prior` 직접 유지, Demmel et al. 2021). (b)는 float32에서 정밀도가 유지되고 고유값 분해가 필요 없어 DSP에 유리하다고 보고됨 (considerations 2)
-- [ ] prior 선형화점도 평행이동 `c_f`로 함께 옮기고 prior 정합 단위 테스트 (considerations 3)
-- [ ] 소거 시 저품질 점(저시차, 고잔차, 역깊이 고분산)은 marginalization Schur에서 제외 (7.2)
-- [ ] host가 빠지는 점의 재기준화: 다음 KF 대신 시차가 크고 화각 중앙에 가까운 KF로 (7.2 host 자동 승격)
+**4단계: marginalization** (`reports/E3.md`)
+- [x] 정보 형태 prior(`BaPrior`, world 선형화점 고정), `ba_marginalize`(가장 오래된 KF + host 점 Schur 소거), 공유 bias random walk(`ba_prior_bias_walk`), gauge 정합(평행이동 Jacobian) 단위 테스트, 연산 모델(112개 중 108 정확, 4 상한)
+- [x] 고유값 정리(대각 스케일링 + Jacobi)는 18.6M/회로 raw(0.43M)의 45배인데 정확도 차이 없음 → 기본 raw
+- [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
+- [ ] **윈도우 정책:** 소거된 KF에 host된 점을 marginalize 후 버림(이중 계산 없음, 60 s RMSE 절반) vs VINS식 재기준화. 실데이터(긴 트랙)에서 5단계에 비교. 소거하지 않고 재기준화하는 변형은 일부 시드에서 발산
+- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 구현으로 드리프트 몫을 분리하고, Schur만 double 또는 square-root(QR) 형태와 비교
+- [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
+- [ ] 두 번째 최신 KF 소거(VINS의 비키프레임 처리)는 E4에서 비키프레임을 윈도우에 넣지 않으므로 보류
+- [ ] 소거 시 저품질 점 제외(7.2), best-parallax host(7.2)는 윈도우 정책 비교와 함께
 
 **5단계: VINS-Fusion 어댑터와 실데이터 평가 (E3 완료 기준)**
 - [ ] VINS-Fusion `optimization()`을 core 호출로 바꾸는 어댑터(로컬 GPL 브랜치에서만, 저장소에 넣지 않음). 11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음
