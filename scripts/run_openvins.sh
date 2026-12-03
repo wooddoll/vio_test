@@ -15,6 +15,8 @@
 #   OV_NAME=<name>                result dir name (default openvins_<mode>)
 #   OV_ROOT=<dir under repo>      result root (default results/E0)
 #   OV_PLAY_ARGS="..."            extra ros2 bag play args (e.g. --start-offset 12)
+#   OV_ENV="NAME=value ..."       environment for the estimator (local patch switches,
+#                                 e.g. OV_HIST_LAG=1 on the vio-histlag branch)
 set -euo pipefail
 
 SEQ="${1:?usage: run_openvins.sh <SEQ> [mono|stereo] [RATE]}"
@@ -47,9 +49,9 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 cp -r "$VIO_WS/src/open_vins/config/$OVCFG" "$OUT/config"
 
 C=/vio_test/$ROOT/$NAME/$SEQ
-echo "${OV_PARAMS:-} ${OV_PLAY_ARGS:-}" > "$OUT/params.txt"
+echo "${OV_PARAMS:-} ${OV_PLAY_ARGS:-} ${OV_ENV:-}" > "$OUT/params.txt"
 "$REPO"/docker/ros2/run.sh "
-ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+env ${OV_ENV:-} ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
     -p config_path:=$C/config/estimator_config.yaml -p verbosity:=WARNING \
     -p use_stereo:=$STEREO -p max_cameras:=$NCAM$PARAMS > $C/openvins.log 2>&1 &
 python3 /vio_test/tools/odom_to_tum.py --topic /ov_msckf/poseimu --type posecov --out $C/traj.txt > $C/recorder.log 2>&1 &
