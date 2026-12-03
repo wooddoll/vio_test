@@ -60,7 +60,9 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] double prior 기준선(`VINS_CORE_PRIOR=vins`: VINS double 소거 → 매 solve `BaPrior` 변환, 초기화 prior handoff 포함): MH_01 +15% → −2%, MH_04 발산/+10~21% → −24%. **prior 정밀도가 주원인** 확인. V1_02 +36%와 V2_03 발산은 그대로(다른 원인)
 - [x] **float32 square-root(QR) prior**(`BaMargOptions.sqrt`): PSD 구조적 보장, 소거 0.56M/회(고유값 정리 18.7M의 1/33). KF0 6-DoF 고정에서는 고유값 정리보다 나빴음(MH_01 +105%) → free gauge와 함께 써야 함. prior 상수는 매 소거 뒤 버림(`VINS_CORE_KEEP_CONST=0`, float32 cost 해상도)
 - [x] **free gauge**(`BaOptions.free_gauge = 1`, KF 고정 없음, VINS가 KF0 yaw/위치 재정합): 11개 전체에서 V1_02 +46% → ±1%, V1_03/V2_01/V2_03 발산 제거. clean_fg 발산 0, 9/11이 +10% 이내(MH_02 +16%, V2_02 +95%). sqrt_fg 8/11 +13% 이내, V2_02 1회 발산 (`reports/E3.md`)
-- [ ] 4-DoF gauge(`free_gauge = 2`, 기준 KF의 yaw + 위치 증분에 강한 penalty): 실데이터 빠른 셋 비교. 합성 시뮬레이션은 첫 윈도우를 참값에서 시작해 KF 고정이 참값 roll/pitch를 주입하므로 gauge 비교에 쓸 수 없음 → 초기 prior(roll/pitch, ba) 추가 후 재비교
+- [ ] 4-DoF gauge(`free_gauge = 2`, 기준 KF의 yaw + 위치 증분에 강한 penalty): 투영 없이는 free gauge보다 나쁨(clean_g4 전체 발산 2, sqrt_g4 V1_02 +83~125%). prior의 반올림 gauge 정보가 원인 → `BaMargOptions.gauge_project`로 4방향 제거하면 sqrt_g4 빠른 셋 4개 모두 생존(V1_02 −5%). 반복/전체 실행으로 기본값 결정
+- [ ] gauge 투영 재삼각화를 rank-4 Givens 갱신으로(현재 dense QR 약 1.2M, 소거 0.56M보다 큼)
+- 참고: 합성 시뮬레이션은 첫 윈도우를 참값에서 시작해 KF 고정이 참값 roll/pitch를 주입하므로 gauge 비교에 쓸 수 없음 → 초기 prior(roll/pitch, ba) 추가 후 재비교
 - [ ] 남은 격차: MH_02(+16~26%), V2_02(clean_fg +95%, sqrt_fg 발산). 반복 실행으로 실행 변동과 구분한 뒤 원인 조사(공유 bias random walk 크기 VINS 환산 7e-5, preintegration 선형화 bias, 점 300 상한)
 - [ ] sqrt vs 고유값 정리 최종 선택: 정확도는 clean_fg가 약간 우세, 비용은 sqrt가 33배 저렴. 반복 실행 2~3회로 판단
 - [ ] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)

@@ -799,6 +799,22 @@ static void test_marginalization()
             ba_marginalize(&P, &st, &opt, 0, &mo, &prior, &arena, &mr);
             const VioOpCount om = vio_opcount_table()[VIO_PHASE_MARGINALIZE];
             CHECK(mr.status == 0, "marginalization failed (%d)", mr.status);
+            {  // gauge information, and its removal (BaMargOptions.gauge_project)
+                float q[4], qp[4];
+                ba_prior_gauge_info(&prior, P.gravity, q);
+                static BaPrior pp;
+                BaMargOptions mp = mo;
+                mp.gauge_project = 1;
+                BaMargReport rp;
+                ba_marginalize(&P, &st, &opt, 0, &mp, &pp, &arena, &rp);
+                ba_prior_gauge_info(&pp, P.gravity, qp);
+                double qmax = 0;
+                for (int j = 0; j < 4; j++) qmax = std::fmax(qmax, std::fabs(qp[j]));
+                std::printf("gauge info (%s bias, clean %d): t %.1e %.1e %.1e yaw %.1e -> projected max %.1e, c %.3f vs %.3f\n",
+                            shared ? "shared" : "per-KF", clean, q[0], q[1], q[2], q[3], qmax, pp.c, prior.c);
+                CHECK(rp.status == 0 && qmax < 1e-6 && std::fabs(pp.c - prior.c) <= 1e-4 * std::fabs(prior.c) + 1e-3,
+                      "gauge projection left information along the gauge");
+            }
             if (clean == 3) {  // same quadratic as the information form
                 static BaPrior pinfo;
                 BaMargOptions m0;

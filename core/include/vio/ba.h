@@ -217,6 +217,11 @@ typedef struct BaMargOptions {
                            (1e-6). The vision part alone has no information on the gauge and the
                            scale; rounding there leaves positive pivots that would accumulate as
                            false information */
+    int gauge_project;  /* 1 (visual-inertial): remove the information along the four gauge
+                           directions (world translation, yaw about gravity) from the new prior
+                           (H <- P H P, or R <- qr(R P)). They carry none in exact arithmetic;
+                           float32 rounding leaves some, which then pins the window to the
+                           prior's old gauge */
 } BaMargOptions;
 typedef struct BaMargReport {
     int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite */
@@ -238,6 +243,11 @@ int ba_marginalize(const BaProblem *problem, const BaState *state, const BaOptio
  * has_sqrt: b = b' - S u, S = Q^1/2, u ~ N(0, I) eliminated by QR of the first 6 rows of R).
  * Call when the window slides by dt. */
 void ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w);
+
+/* Information of a visual-inertial prior along its gauge directions (orthonormalized:
+ * translation x, y, z, then yaw about gravity), q_j = n_j^T H n_j / (trace H / dim).
+ * Zero in exact arithmetic. Diagnostic. */
+void ba_prior_gauge_info(const BaPrior *prior, const float gravity[3], float q[4]);
 
 /* Sum of squared residuals at state (float, same residual as ba_solve). Uses no arena. */
 float ba_sse(const BaProblem *problem, const BaState *state);

@@ -1334,6 +1334,9 @@ int qr_columns(float *A, int C, int M, int *ri, int prow, int j0, int j1, int *p
 }  // namespace
 
 // Information form of a square-root prior: H = R^T R, b = R^T r, c = r^T r + c0 (info order).
+namespace {
+void prior_gauge_project(BaPrior *pr, const float *gravity);
+}
 static void prior_info_from_sqrt(BaPrior *pr)
 {
     const int n = pr->dim;
@@ -1523,6 +1526,7 @@ extern "C" void ba_marg_default_options(BaMargOptions *o)
     o->eig_threshold = 1e-6f;
     o->sqrt = 0;
     o->vision_pivot = 1e-6f;
+    o->gauge_project = 0;
 }
 
 extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaOptions *opt_in, int kf_m,
@@ -1753,12 +1757,179 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             }
         }
         }  // information form
+        if (status == 0 && mo->gauge_project && out->vi) prior_gauge_project(out, P->gravity);
     }
     rep->arena_used_peak = arena->peak - mark;
     if (peak_before > arena->peak) arena->peak = peak_before;
     vio_arena_release(arena, mark);
     if (status != 0) out->num_kf = 0;
     return rep->status = status;
+}
+
+
+// ---- gauge directions of a visual-inertial prior ----------------------------------------
+namespace {
+// The four null directions of a visual-inertial problem in the prior's world-frame increments
+// at x_lin (information layout), orthonormalized: world translation d (pose: dt_k = -R_k d)
+// and world yaw alpha about g through the origin (dtheta_k = -alpha R_k g^, dv_k = alpha g^ x v_k).
+// Q: dim x 4, column-major (Q + j * dim). Returns the number of independent columns.
+int prior_gauge_dirs(const BaPrior *pr, const float *gravity, real *Q)
+{
+    const int n = pr->dim, bsz = 6 + (pr->vi ? 3 : 0) + (pr->vi && !pr->shared_bias ? 6 : 0);
+    real gn = real(0.0f);
+    for (int i = 0; i < 3; i++) gn += real(gravity[i]) * gravity[i];
+    gn = vsqrt(gn);
+    real g[3];
+    for (int i = 0; i < 3; i++) g[i] = real(gravity[i]) / gn;
+    for (int i = 0; i < 4 * n; i++) Q[i] = real(0.0f);
+    for (int k = 0; k < pr->num_kf; k++) {
+        const float *R = pr->R_lin[k];
+        const int o = k * bsz;
+        for (int a = 0; a < 3; a++) {  // translation columns a
+            for (int i = 0; i < 3; i++) Q[a * n + o + 3 + i] = -real(R[3 * i + a]);
+        }
+        real rg[3];
+        for (int i = 0; i < 3; i++) rg[i] = real(R[3 * i]) * g[0] + real(R[3 * i + 1]) * g[1] + real(R[3 * i + 2]) * g[2];
+        for (int i = 0; i < 3; i++) Q[3 * n + o + i] = -rg[i];
+        if (pr->vi) {
+            const float *v = pr->v_lin[k];
+            Q[3 * n + o + 6 + 0] = g[1] * v[2] - g[2] * v[1];
+            Q[3 * n + o + 6 + 1] = g[2] * v[0] - g[0] * v[2];
+            Q[3 * n + o + 6 + 2] = g[0] * v[1] - g[1] * v[0];
+        }
+    }
+    int m = 0;  // modified Gram-Schmidt
+    for (int j = 0; j < 4; j++) {
+        real *q = Q + j * n;
+        for (int l = 0; l < m; l++) {
+            const real *ql = Q + l * n;
+            real d = real(0.0f);
+            for (int i = 0; i < n; i++) d += ql[i] * q[i];
+            for (int i = 0; i < n; i++) q[i] -= d * ql[i];
+        }
+        real nn = real(0.0f);
+        for (int i = 0; i < n; i++) nn += q[i] * q[i];
+        if (!(nn > real(1e-12f))) continue;
+        const real inv = real(1.0f) / vsqrt(nn);
+        real *dst = Q + m * n;
+        for (int i = 0; i < n; i++) dst[i] = q[i] * inv;
+        m++;
+    }
+    return m;
+}
+
+// Removes the information along the gauge directions (BaMargOptions.gauge_project):
+// H <- P H P, b <- P b, P = I - Q Q^T. Square-root form: R <- R P re-triangularized by
+// Householder QR (r <- Q_h^T r); the bias columns stay in the first rows.
+void prior_gauge_project(BaPrior *pr, const float *gravity)
+{
+    const int n = pr->dim;
+    real Q[4 * VIO_PRIOR_MAX_DIM];
+    const int m = prior_gauge_dirs(pr, gravity, Q);
+    if (pr->has_sqrt) {
+        float *R = pr->R;
+        for (int r = 0; r < n; r++) {  // row r of R: R_r <- R_r - (R_r q) q^T (columns in sqrt order)
+            for (int j = 0; j < m; j++) {
+                const real *q = Q + j * n;
+                real d = real(0.0f);
+                for (int c = 0; c < n; c++) d += real(R[r * n + c]) * q[info_of_sq(pr, c)];
+                if (d == real(0.0f)) continue;
+                for (int c = 0; c < n; c++) R[r * n + c] = to_f(real(R[r * n + c]) - d * q[info_of_sq(pr, c)]);
+            }
+        }
+        float v[VIO_PRIOR_MAX_DIM];
+        for (int c = 0; c < n; c++) {  // Householder QR, column c, rows c..n-1
+            real nn = real(0.0f);
+            int last = c;
+            for (int r = c; r < n; r++)
+                if (R[r * n + c] != 0.0f) {
+                    nn += real(R[r * n + c]) * R[r * n + c];
+                    last = r;
+                }
+            if (last == c) continue;  // already triangular in this column
+            const real nr = vsqrt(nn);
+            const real x0 = R[c * n + c];
+            const real alpha = x0 > real(0.0f) ? -nr : nr;
+            for (int r = c; r <= last; r++) v[r] = R[r * n + c];
+            v[c] = to_f(x0 - alpha);
+            real vv = real(0.0f);
+            for (int r = c; r <= last; r++) vv += real(v[r]) * v[r];
+            if (!(vv > real(0.0f))) continue;
+            const real beta = real(2.0f) / vv;
+            for (int cc = c + 1; cc < n; cc++) {
+                real d = real(0.0f);
+                for (int r = c; r <= last; r++) d += real(v[r]) * R[r * n + cc];
+                if (d == real(0.0f)) continue;
+                d = d * beta;
+                for (int r = c; r <= last; r++) R[r * n + cc] = to_f(real(R[r * n + cc]) - d * v[r]);
+            }
+            real d = real(0.0f);
+            for (int r = c; r <= last; r++) d += real(v[r]) * pr->r[r];
+            d = d * beta;
+            for (int r = c; r <= last; r++) pr->r[r] = to_f(real(pr->r[r]) - d * v[r]);
+            R[c * n + c] = to_f(alpha);
+            for (int r = c + 1; r <= last; r++) R[r * n + c] = 0.0f;
+        }
+        prior_info_from_sqrt(pr);
+        return;
+    }
+    float *H = pr->H;
+    real HQ[4 * VIO_PRIOR_MAX_DIM], QHQ[16];
+    for (int j = 0; j < m; j++)
+        for (int i = 0; i < n; i++) {
+            real s = real(0.0f);
+            for (int k = 0; k < n; k++) s += real(H[i * n + k]) * Q[j * n + k];
+            HQ[j * n + i] = s;
+        }
+    for (int a = 0; a < m; a++)
+        for (int b = 0; b < m; b++) {
+            real s = real(0.0f);
+            for (int i = 0; i < n; i++) s += Q[a * n + i] * HQ[b * n + i];
+            QHQ[a * 4 + b] = s;
+        }
+    for (int i = 0; i < n; i++)
+        for (int k = i; k < n; k++) {
+            real s = real(H[i * n + k]);
+            for (int a = 0; a < m; a++) {
+                s -= HQ[a * n + i] * Q[a * n + k] + Q[a * n + i] * HQ[a * n + k];
+                for (int b = 0; b < m; b++) s += Q[a * n + i] * QHQ[a * 4 + b] * Q[b * n + k];
+            }
+            H[i * n + k] = H[k * n + i] = to_f(s);
+        }
+    real qb[4];
+    for (int a = 0; a < m; a++) {
+        real s = real(0.0f);
+        for (int i = 0; i < n; i++) s += Q[a * n + i] * pr->b[i];
+        qb[a] = s;
+    }
+    for (int i = 0; i < n; i++) {
+        real s = real(pr->b[i]);
+        for (int a = 0; a < m; a++) s -= qb[a] * Q[a * n + i];
+        pr->b[i] = to_f(s);
+    }
+}
+}  // namespace
+
+extern "C" void ba_prior_gauge_info(const BaPrior *pr, const float gravity[3], float q[4])
+{
+    for (int j = 0; j < 4; j++) q[j] = 0.0f;
+    if (!pr || pr->num_kf == 0 || !pr->vi) return;
+    const int n = pr->dim;
+    real Q[4 * VIO_PRIOR_MAX_DIM];
+    // raw (not orthonormalized) directions: translation x/y/z, yaw, each normalized
+    const int m = prior_gauge_dirs(pr, gravity, Q);
+    real tr = real(0.0f);
+    for (int i = 0; i < n; i++) tr += real(pr->H[i * n + i]);
+    tr = tr / real(float(n));
+    for (int j = 0; j < m; j++) {
+        real s = real(0.0f);
+        for (int i = 0; i < n; i++) {
+            real hi = real(0.0f);
+            for (int k = 0; k < n; k++) hi += real(pr->H[i * n + k]) * Q[j * n + k];
+            s += Q[j * n + i] * hi;
+        }
+        q[j] = to_f(s / tr);
+    }
 }
 
 extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr_w)
