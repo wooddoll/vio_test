@@ -36,11 +36,12 @@ E2~E3(1~4단계)에서 확인된 사항을 반영하고, **E3 5~6단계 ~ E7**�
 - **특징점 공간 분포 · 검출기(FAST vs GFTT) · 멀티레벨 검출/추적:** 키프레임 검출 시 격자 버킷팅과 최소 거리 마스크로 특징점 쏠림을 방지하고, FAST와 GFTT의 추적 길이·ATE 차이를 비교한다. 또한 `pyr0` 단독 검출 대비 **멀티레벨 검출(`pyr0` 우선 채움 + 빈 셀만 `pyr1`/`pyr2` 보충)**을 ablation으로 검토한다. 특징점에 `level`을 저장해 KLT 종료 레벨(`L_max → level`), depth filter 분산($\times 4^l$), BA/pose-only 가중치($\times 2^{-l}$)에 반영하면, 모션 블러(UZH-FPV)·저텍스처 구간 강건성과 `pyr0` 추적 비용 절감 효과를 함께 확인할 수 있다.
 - **Pose-only GN 강건성 및 비동기 BA 대비 인터페이스:** 매 프레임 pose-only GN은 랜드마크가 고정이므로 Huber loss와 outlier 제거가 필수이며, 특징점이 급감한 구간에서도 IMU 예측 prior에 안정적으로 의존하도록 가중치를 맞춘다. 또한 추후 비동기 키프레임 BA를 대비해 "최신 BA 완료 키프레임 상태 + 이후 IMU preintegration"을 기준으로 동작하도록 인터페이스를 분리해 둔다.
 - **키프레임 정책 및 정지/초기화 판정:** 시차·추적 점 수·시간 간격에 따른 키프레임 비율과 백엔드 호출 빈도·ATE 트레이드오프를 측정한다. 정지 구간에서 불필요한 키프레임과 드리프트가 쌓이지 않도록 정지 판정(ZUPT 연계)을 두고, E0 OpenVINS `MH_04` 사례처럼 시작 직후 흔들림 구간에서 정적 초기화가 오작동하지 않도록 IMU 분산 기반 정지 판정과 동적 초기화 전환 조건을 명확히 한다.
+- **E4b Hybrid MSCKF + 소수 SLAM 랜드마크 (Google Tango / OC-MSCKF 참고):** E4b에서 MSCKF를 비교할 때 순수 MSCKF뿐만 아니라 장기 트랙 10~20개만 상태에 유지하는 **Hybrid MSCKF(MSCKF + SLAM features)**를 함께 평가한다. 특히 Square-root(QR) 형태와 OC/FEJ를 결합하면 정지·저속·왕복 구간 드리프트 억제와 float32 수치 안정성($\kappa^2 \to \kappa$)을 동시에 검증할 수 있다.
 
-## 6. Relocalization / Loop Closure의 Orientation 필터링 (E7)
-- binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 P3P/EPnP RANSAC 반복이 급증할 수 있다.
-- 키프레임 특징점에 방향각(`uint8_t`, 1 B/점)을 함께 저장해 **orientation histogram(예: 30-bin, 상위 3개 bin 유지)**으로 사전 필터링했을 때의 **RANSAC 반복 수·재위치 성공률·오검출률** 차이를 ablation으로 확인한다.
-- 효과가 확실하면 이식 대상 descriptor 추출기에도 방향각 출력을 요구사항으로 반영한다.
+## 6. Relocalization / Loop Closure 설계 및 Orientation 필터링 (E7)
+- **Orientation histogram 사전 필터링:** binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 P3P/EPnP RANSAC 반복이 급증할 수 있다. 키프레임 특징점에 방향각(`uint8_t`, 1 B/점)을 함께 저장해 **orientation histogram(예: 30-bin, 상위 3개 bin 유지)**으로 사전 필터링했을 때의 **RANSAC 반복 수·재위치 성공률·오검출률** 차이를 ablation으로 확인한다. 효과가 확실하면 이식 대상 descriptor 추출기에도 방향각 출력을 요구사항으로 반영한다.
+- **`odom` vs `map` 좌표계 분리 (Google Tango `START_OF_SERVICE` / `AREA_DESCRIPTION` 참고):** 재위치 추정이나 루프 클로저 발생 시 실시간 VIO 상태(`odom → base_link`)를 강제로 점프시키지 않고, 연속적인 로컬 궤적은 유지한 채 보정량만 별도 4-DoF 변환(`map → odom`)으로 출력한다(ROS2/Nav2 표준과 정합).
+- **ADF식 경량 multi-session 지도 직렬화:** 키프레임 원본 이미지는 버리고 `(pose, binary descriptor, 3D 점, 경량 전역 기술자/covisibility)`만 압축 직렬화해 다음 세션 재위치 추정에 재사용한다.
 
 ## 7. 추가 알고리즘 아이디어 백로그 (단계별 · 장기 검토)
 
