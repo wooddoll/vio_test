@@ -54,7 +54,10 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - 순서 결정(2026-12-03): float prior 정밀도 분석보다 어댑터를 먼저 한다. VINS-Fusion(Ceres, double)이 시스템 수준 double 기준이므로, core가 ATE +10% 이내면 float prior는 병목이 아니고, 벗어날 때만 오프라인 double 분석 → float32 QR prior로 간다
 - 어댑터 설계: VINS `optimization()`만 교체(초기화, outlier 제거, 실패 판정은 VINS 그대로). VINS 윈도우는 비키프레임 포함 11 프레임 = `VIO_MAX_KF`. preintegration은 VINS의 acc/gyr 버퍼를 core `imu_preint`로 다시 적분. prior는 어댑터가 core `BaPrior`로 따로 유지: MARGIN_OLD → `ba_marginalize(0)` 후 번호 이동, MARGIN_SECOND_NEW → 그 프레임 영상 관측은 버리고(VINS와 같음) prior가 그 프레임을 포함할 때만 prior 블록만 소거(IMU factor는 VINS가 다음 preintegration에 이어 붙이므로 소거하면 이중 계산). Huber 1.0(whitened) = core `huber_delta` 1.5/460 + `vision_weight` 460/1.5
 - [x] 어댑터: 로컬 GPL 브랜치 `vio-core-backend`(`VINS_CORE_*` 환경변수, `scripts/run_vins.sh`가 전달). 같은 상태에서 core cost = Ceres cost(808.25 vs 808.06). core 수정: prior-only VI 소거, 부분 구속 KF 소거 ridge 재시도
-- [ ] **11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음** — 1차(`reports/E3.md` 5단계): 8개는 VINS 수준(−67~+46%), MH_04/V1_03/V2_03에서 간헐 발산. solve 2.5 ms vs Ceres 15.7 ms
+- [x] **E3 권장 구성 확정(2026-12-04):** sqrt prior + 4-DoF gauge + gauge 투영 + 상수 버림. 혼돈 시퀀스 5회 반복 발산 1/20(VINS 3/20, clean_fg 4/20). 완료 기준을 "발산률 ≤ VINS, ATE가 VINS 실행 분포 안"으로 재정의(VINS 자체 변동 때문, `reports/E3.md`)
+- [ ] 남은 격차: V2_02 정확도 +16~124%(발산은 안 함), MH_01 +12%, V1_03 +17%(둘 다 재현됨)
+- [x] 실행 간 변동 원인: VINS 프레임 parity(`VINS_FRAME_PARITY`)로는 재현성 안 생김 → 비동기 KLT 예측. 반복 통계로 판단
+- [ ] (이전 기록) **11개 시퀀스 ATE가 VINS 대비 +10% 이내, 발산 없음** — 1차(`reports/E3.md` 5단계): 8개는 VINS 수준(−67~+46%), MH_04/V1_03/V2_03에서 간헐 발산. solve 2.5 ms vs Ceres 15.7 ms
 - [x] float32 정보 형태 prior는 실데이터에서 부정치가 됨(raw는 MH_01 57 s 발산) → 고유값 정리(18.7M/회) 필수. LDLᵀ pivot 클램프(`clean = 2`, 0.97M)는 bias 정보를 잃어 기본값 불가
 - 평가 방식(2026-12-03): 전체 11개 대신 경향별 대표 4개 빠른 셋(`scripts/run_core_set.sh quick`, MH_01 / V1_02 / MH_04 / V2_03, 약 4분). 전체는 꼭 필요할 때만
 - [x] double prior 기준선(`VINS_CORE_PRIOR=vins`: VINS double 소거 → 매 solve `BaPrior` 변환, 초기화 prior handoff 포함): MH_01 +15% → −2%, MH_04 발산/+10~21% → −24%. **prior 정밀도가 주원인** 확인. V1_02 +36%와 V2_03 발산은 그대로(다른 원인)

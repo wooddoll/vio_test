@@ -53,6 +53,9 @@ sleep 3
 ros2 bag play $DATA_DIR/ros2 --rate $RATE --topics $IMU_TOPIC $CAM0_TOPIC > $C/play.log 2>&1
 sleep 3
 kill -INT \$REC 2>/dev/null || true
+# the recorder occasionally ignores SIGINT (seen once): give it 10 s, then force it
+for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 \$REC 2>/dev/null || break; sleep 1; done
+kill -TERM \$REC 2>/dev/null || true
 wait \$REC 2>/dev/null || true
 # vins_node ignores SIGINT; give it a moment, then force it.
 kill -TERM \$VINS 2>/dev/null || true
