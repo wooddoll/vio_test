@@ -28,6 +28,30 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 ## E3 core IMU + marginalization
 
+### 실행 계획 (2026-12-04 갱신, considerations.md 리뷰 반영)
+
+안정성 최우선. 각 단계는 혼돈 시퀀스(MH_05, V2_01~03) 반복으로 발산률이 기준(권장 구성, NaN 수정 후 0/24) 이하인지 먼저 본다.
+
+1. **코드 리뷰 수정(안정성·이식, considerations 2·3):** 동작이 바뀌지 않거나 무시할 크기만 바뀌는 수정이라 먼저 한다.
+   - [ ] `ba_prior_finite`: `x - x` 대신 비트 복사 후 지수부 검사(`-ffast-math`에서도 유효)
+   - [ ] `qr_columns` `k == 1` 분기에도 같은 하한(|a| ≤ 1e-15 → 0)
+   - [ ] `ba_estimate_ops`에 `free_gauge` 반영(4-DoF에서 `max_ops` 예산이 맞도록), 계측 빌드와 대조
+   - [ ] 메모리: sqrt 소거에서 `Hf`/`Vm`(2·nv², ~88 KB) 할당 제거, `ba_prior_bias_walk`의 `B`(~7.5 KB 스택) arena로. `BaPrior` H/R 이중 보관(~185 KB)은 구조 변경이라 E6에서
+   - 검증: 단위 테스트, 합성 시퀀스 결과 동일, 혼돈 1회 + 빠른 셋 1회 회귀 없음
+2. **초기화 품질 판정 + 재초기화(1순위):**
+   - [ ] 기존 실행 전부(약 150개)에서 초기화 직후 신호(첫 solve cost, IMU 잔차 몫, 특징점 수, 초기 ba/scale)와 결과(발산, 첫 20 s 오차)를 대조해 판정 기준과 임계값을 고른다. 오탐(정상 초기화를 버림)도 센다
+   - [ ] 어댑터: 불량 판정 시 VINS 재초기화(상태 초기화 → 초기화 재시도). prior/윈도우 리셋 포함
+   - [ ] 평가: 재초기화로 좌표계가 끊기므로 구간별 SE3 정렬 ATE + 추적 유지 시간 비율 + 재초기화 횟수. 혼돈 시퀀스 5회 이상
+3. **초기화 직후 격차(considerations 3 개선점 2):** V2_02 첫 20 s, MH_01 +12%, V1_03 +17%
+   - [ ] 공유 bias random walk가 초기 불량 ba를 일찍 잠그는지: 초기화 후 2~5 s bias walk 완화 실험
+   - [ ] `vision_pivot`(1e-6)이 초기 약한 스케일 방향을 자르는지: 1e-7/1e-5 비교
+4. **비용 절감 재판정(2·3단계 이후, 모두 혼돈 시퀀스 7회 발산률로 판정):**
+   - [ ] 선형화 재사용 재판정
+   - [ ] sqrt gauge 투영 비용(559k → 1091k): 소거 후 남는 R에만 투영 / Q가 0인 열 생략
+   - [ ] Powell dogleg(거부 step 재분해 제거, arena 증가 없음)
+   - [ ] warm start + `max_ops` 조기 종료 누적 오차, `final_radius` 이어받기(`VINS_CORE_RADIUS_CARRY`, 미시험)
+5. **E3 마무리:** 전체 11개 3회로 완료 기준 확인 → 보고서 정리 → E4(자체 초기화는 2단계 결과를 정지 판정·초기 prior 설계에 반영)
+
 - [x] 1단계: IMU preintegration(`vio/imu.h`, Forster error-state + midpoint 회전, bias 1차 Jacobian, 9×9 공분산 whitening). 200 Hz 1 s에서 float−double 차 dR 2.4e-7, dv 4.3e-6, dp 4e-7. 샘플당 mul 1740 + add 1561
 - [x] 2단계: IMU factor를 넣은 VI BA(KF당 pose 6 + v/ba/bg 9, `BaProblem.imu`, `vision_weight`). 합성 11 KF 2.5 s: 잡음 없으면 정확히 복원, 1 px + IMU 잡음에서 10회 반복, 최종 cost가 참값 cost보다 낮음(pos 8 mm, rot 3 mrad, vel 3 cm/s). nv 159에서 반복당 약 2.5 M mul+add, solve(LDLᵀ)가 55%
 남은 단계는 아래 순서로 진행한다. 아이디어 번호는 `considerations.md` 절 번호. (내 제안)은 이번 계획 수립 때 추가한 항목.
@@ -44,9 +68,9 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] 고유값 정리(대각 스케일링 + Jacobi)는 18.6M/회로 raw(0.43M)의 45배인데 정확도 차이 없음 → 기본 raw
 - [x] 연속 윈도우 합성 시뮬레이션: prior로 반복 16 → 4회, 60 s 위치 RMSE 1.26 → 1.19 m(VINS식 재기준화), host 점 버림 0.62 m
 - [x] **윈도우 정책:** 합성(긴 트랙)에서는 host 점 버림이 60 s RMSE 절반이었지만, 실데이터(EuRoC, 5단계)에서는 버림이 더 나쁨(MH_02 +71%, MH_04 +181%) → **VINS식 재기준화로 결정**
-- [ ] float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 해는 오프라인 드리프트 몫 분리 전용으로만 사용하고(DSP hot path는 float32 전용), 실제 오차가 유의미하면 **순수 float32 square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)로 전환
+- [x] (해결: sqrt prior 채택) float32 prior 정밀도: 약한 방향 정보(~20)가 H(~1e6)의 반올림 수준 → 재풀이가 같은 cost에서 수 mm~2 cm 이동. double 기준 해는 오프라인 드리프트 몫 분리 전용으로만 사용하고(DSP hot path는 float32 전용), 실제 오차가 유의미하면 **순수 float32 square-root(QR) prior**(`R dx + r`, 조건수 $\kappa$ 유지)로 전환
 - [x] `ba_prior_bias_walk` 수치 안정화: $S(I + S H_{bb} S)^{-1}S$, $S = Q^{1/2}$ 형태로 변경(`Q⁻¹` 미생성). double 공분산 형태 기준과 비교해 VINS/데이터시트 잡음 모두 H 상대 오차 1e-7
-- [ ] 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
+- [x] (해결: 4-DoF + 투영 채택) 4-DoF gauge: 지금은 가장 오래된 KF의 pose 6개를 고정(roll/pitch도 고정 → 과구속). yaw + 위치만 고정하는 방식과 비교
 - [ ] 두 번째 최신 KF 소거(VINS의 비키프레임 처리)는 E4에서 비키프레임을 윈도우에 넣지 않으므로 보류
 - [ ] 소거 시 저품질 점 제외(7.2), best-parallax host(7.2)는 윈도우 정책 비교와 함께
 
@@ -67,12 +91,12 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [x] double prior 기준선(`VINS_CORE_PRIOR=vins`: VINS double 소거 → 매 solve `BaPrior` 변환, 초기화 prior handoff 포함): MH_01 +15% → −2%, MH_04 발산/+10~21% → −24%. **prior 정밀도가 주원인** 확인. V1_02 +36%와 V2_03 발산은 그대로(다른 원인)
 - [x] **float32 square-root(QR) prior**(`BaMargOptions.sqrt`): PSD 구조적 보장, 소거 0.56M/회(고유값 정리 18.7M의 1/33). KF0 6-DoF 고정에서는 고유값 정리보다 나빴음(MH_01 +105%) → free gauge와 함께 써야 함. prior 상수는 매 소거 뒤 버림(`VINS_CORE_KEEP_CONST=0`, float32 cost 해상도)
 - [x] **free gauge**(`BaOptions.free_gauge = 1`, KF 고정 없음, VINS가 KF0 yaw/위치 재정합): 11개 전체에서 V1_02 +46% → ±1%, V1_03/V2_01/V2_03 발산 제거. clean_fg 발산 0, 9/11이 +10% 이내(MH_02 +16%, V2_02 +95%). sqrt_fg 8/11 +13% 이내, V2_02 1회 발산 (`reports/E3.md`)
-- [ ] 4-DoF gauge(`free_gauge = 2`, 기준 KF의 yaw + 위치 증분에 강한 penalty): 투영 없이는 free gauge보다 나쁨(clean_g4 전체 발산 2, sqrt_g4 V1_02 +83~125%). prior의 반올림 gauge 정보가 원인 → `BaMargOptions.gauge_project`로 4방향 제거하면 sqrt_g4 빠른 셋 4개 모두 생존(V1_02 −5%). 반복/전체 실행으로 기본값 결정
-- [ ] sqrt gauge 투영 비용 절감: 소거 전 행 투영으로 559k → 1091k. 남는 블록만 투영하거나 IMU 행의 희소성을 유지하는 순서 검토
+- [x] (권장 구성으로 확정) 4-DoF gauge(`free_gauge = 2`, 기준 KF의 yaw + 위치 증분에 강한 penalty): 투영 없이는 free gauge보다 나쁨(clean_g4 전체 발산 2, sqrt_g4 V1_02 +83~125%). prior의 반올림 gauge 정보가 원인 → `BaMargOptions.gauge_project`로 4방향 제거하면 sqrt_g4 빠른 셋 4개 모두 생존(V1_02 −5%). 반복/전체 실행으로 기본값 결정
+- [ ] (→ 실행 계획 4) sqrt gauge 투영 비용 절감: 소거 전 행 투영으로 559k → 1091k. 남는 블록만 투영하거나 IMU 행의 희소성을 유지하는 순서 검토
 - 참고: 합성 시뮬레이션은 첫 윈도우를 참값에서 시작해 KF 고정이 참값 roll/pitch를 주입하므로 gauge 비교에 쓸 수 없음 → 초기 prior(roll/pitch, ba) 추가 후 재비교
 - [ ] 남은 격차: MH_02(+16~26%), V2_02(clean_fg +95%, sqrt_fg 발산). 반복 실행으로 실행 변동과 구분한 뒤 원인 조사(공유 bias random walk 크기 VINS 환산 7e-5, preintegration 선형화 bias, 점 300 상한)
-- [ ] sqrt vs 고유값 정리 최종 선택: 정확도는 clean_fg가 약간 우세, 비용은 sqrt가 33배 저렴. 반복 실행 2~3회로 판단
-- [ ] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)
+- [x] (sqrt 선택: 발산 clean_fg 4/20) sqrt vs 고유값 정리 최종 선택: 정확도는 clean_fg가 약간 우세, 비용은 sqrt가 33배 저렴. 반복 실행 2~3회로 판단
+- [x] 3단계의 bias 표현을 실데이터에서 확정 (1차: KF별 bias는 V1_03/V2_03 모두 발산 → 공유 bias 유지)
 - [ ] (E3) core 자신의 이전 해로 시작하는 warm start(이전 윈도우 해 + IMU 전파로 신규 KF 초기값) 측정
 - [ ] (E3) 초기 radius를 이전 윈도우의 마지막 radius로 이어받기(MH_02 #72처럼 처음 몇 step이 모두 거부되는 경우)
 - [ ] td는 처음엔 고정. 온라인 td 1차 근사(7.2)는 VINS의 td 추정과 같은 조건에서 비교
