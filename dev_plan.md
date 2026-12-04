@@ -143,7 +143,9 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - **추적 손실과 실패 정책:**
     - 추적 점이 임계값 아래로 떨어지면 즉시 재검출하고, 그동안 pose는 IMU 전파로 유지한다.
     - IMU-only 구간이 일정 시간을 넘거나, 백엔드 잔차나 bias가 비정상이면 실패로 판정한다. VINS-Fusion ROS2 포트는 `failureDetection()`이 항상 false라 이 판정이 없다.
-    - 실패 시 처리: (1) 재초기화(새 좌표계, 궤적 끊김을 기록), (2) 재위치 추정이 있으면 이전 좌표계로 복귀(TODO.md 참고).
+    - 실패 시 처리 (`considerations.md` 5.1절 4단계 방어 심층): (1) 키프레임 지도가 있으면 E7 중력 정렬 2-point 재위치추정을 먼저 시도하고, 성공하면 그 자세를 고정한 채 속도·bias만 다시 초기화해 이전 좌표계로 복귀, (2) 안 되면 게이트된 재초기화(격한 움직임 중 보류, 첫 solve cost 검증 후 출력 재개, 새 좌표계와 궤적 끊김을 기록).
+    - 재위치추정에 넣는 중력 방향은 VIO 상태(발산했을 수 있음)가 아니라 원시 IMU(저가속 구간 가속도계, 또는 마지막 정상 상태에서 자이로만 전파)에서 구한다.
+    - IMU-only 버티기는 0.5 s 안팎을 상한으로 하고, 그 이상은 휠 odom이 있을 때만 허용한다.
     - 실패 감지 횟수, IMU-only 구간 길이, 재초기화 횟수를 보고한다.
   - **pose-only GN:** 점은 고정하고, 재투영 잔차와 IMU 예측 prior로 3~5회 반복한다.
   - **depth filter (Vogiatzis & Hernández 2011, SVO 방식):**
@@ -165,7 +167,12 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 
 - **진행 (2026-12-04, `reports/E4.md`):**
   - 구현하고 합성 검증한 모듈: 카메라 모델(radtan/KB4, 해석적 Jacobian), 자이로 회전 예측, 지연 LUT, KLT 추적기와 `track_bench`, pose-only GN, 다시점 삼각측량과 역깊이 seed, 자이로 보상 2-point RANSAC.
-  - **실데이터 검증은 아직 없다.** 다음은 `track_bench` 전체 실행(예측 방식 3종 + 2-point)이다.
+  - `track_bench` 실데이터 실행 완료(EuRoC 11 + UZH 5): FB 1 px가 붕괴의 주원인이고, FB 끔 + 자이로 2-point가 붕괴 1/20, LK 비용 절반이다.
+  - 도입 순서 (2026-12-04 재수립, `TODO.md` 우선순위):
+    1. VINS frontend에 FB 끔 / FB 끔 + 2-point를 넣어 혼돈 시퀀스에서 ATE·감지 횟수 비교 (진행 중).
+    2. 1a: Health Gate + 게이트된 재초기화.
+    3. 1b: 키프레임 지도 + descriptor → 재위치 우선 복구 (E7).
+    4. 2단계: Active Rescue, E5 Direct 조건부 폴백 (1단계에서 남는 실패 구간 분석 후).
   - 리뷰에서 나온 보완점:
     - pose-only 연산량: 점·반복당 mul 약 240. Jacobian 고정 GN과 비교한다.
     - seed 공분산 과신: BA prior로 쓰지 못하게 코드에서 막는다.
