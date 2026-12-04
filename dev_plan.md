@@ -40,6 +40,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **데이터:** EuRoC MAV 전체(MH_01~05, V1_01~03, V2_01~03).
   - https://docs.openvins.com/gs-datasets.html 에서 ground truth가 있는 데이터를 추가
 - **정확도:** `evo`로 ATE(SE3/Sim3 정렬)와 RPE를 계산한다. 같은 데이터에서 VINS-Fusion(mono+IMU)을 baseline으로 돌린다.
+  - **EuRoC GT는 OpenVINS 재추정본(`gt_openvins.csv`, `ov_data`)을 쓴다.** 원본 `mav0/state_groundtruth_estimate0`에는 신뢰할 수 없는 구간이 있다(V1_01_easy는 OpenVINS가 vicon2gt로 다시 계산했다). 원본은 데이터 폴더에 남아 있지만 어떤 평가에도 쓰지 않는다. `scripts/prepare_euroc.sh`가 받아 두고, `eval_e0.py`, `eval_segments.py`, `lib_seq.sh`, `track_bench`(GT 자이로 bias 포함)가 이 파일을 읽는다.
   - **UZH-FPV는 ATE만 쓴다.** GT 자세(orientation)는 추정치라 믿을 수 없다. GT 자세가 들어가는 지표는 UZH에서 쓰지 않는다. 회전·이동 RPE(상대 자세가 GT 자세 좌표계로 표현됨), GT 상대 자세 기반 에피폴라 오차(track_bench), GT 자세로 만든 IMU-frame 변환이 여기에 해당한다. ATE 정렬(Umeyama)은 위치만 쓰므로 괜찮다.
 - **비용:** PC 실행 시간이 아니라 **phase별 연산 수와 메모리 최대 사용량**을 주 지표로 쓴다. PC 시간은 참고로만 적는다.
 - **재현성:** 모든 결과는 스크립트 하나로 재생성할 수 있어야 한다. 각 결과에 commit hash와 설정을 기록한다.
