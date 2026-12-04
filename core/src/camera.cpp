@@ -1,6 +1,7 @@
 // Camera models (dev_plan E4). Written from the model definitions (Kannala & Brandt 2006,
 // Brown-Conrady radial-tangential); no external code.
 #include "vio/camera.h"
+#include "vio/camera_impl.h"
 
 #include <math.h>
 
@@ -33,29 +34,24 @@ float kb4_theta_d(const float *k, float t, float *dt)
     return t * poly;
 }
 
-const float kKb4MaxTheta = 1.65f;  // ~95 deg: beyond that the polynomial is not calibrated
+using vio::cam::kKb4MaxTheta;
 }  // namespace
 
 extern "C" int vio_cam_project(const VioCamera *cam, const float p[3], float uv[2])
 {
     if (!finite3(p)) return 0;
-    if (cam->model == VIO_CAM_KB4) {
-        const float r = sqrtf(p[0] * p[0] + p[1] * p[1]);
-        const float t = atan2f(r, p[2]);
-        if (t > kKb4MaxTheta) return 0;
-        const float td = kb4_theta_d(cam->d, t, nullptr);
-        // r -> 0: td / r -> 1 / z (theta ~ r / z)
-        const float s = r > 1e-8f ? td / r : 1.0f / p[2];
-        uv[0] = cam->fx * p[0] * s + cam->cx;
-        uv[1] = cam->fy * p[1] * s + cam->cy;
-        return 1;
-    }
-    if (!(p[2] > 1e-6f)) return 0;
-    const float x = p[0] / p[2], y = p[1] / p[2];
-    float xd, yd;
-    radtan_distort(cam->d, x, y, &xd, &yd, nullptr);
-    uv[0] = cam->fx * xd + cam->cx;
-    uv[1] = cam->fy * yd + cam->cy;
+    float q[2];
+    if (!vio::cam::project<float>(*cam, p, q, nullptr)) return 0;
+    uv[0] = q[0], uv[1] = q[1];
+    return 1;
+}
+
+extern "C" int vio_cam_project_jac(const VioCamera *cam, const float p[3], float uv[2], float J[6])
+{
+    if (!finite3(p)) return 0;
+    float q[2];
+    if (!vio::cam::project<float>(*cam, p, q, J)) return 0;
+    uv[0] = q[0], uv[1] = q[1];
     return 1;
 }
 

@@ -26,6 +26,9 @@ typedef struct VioCamera {
  * camera for radtan, beyond the model's angle for kb4, or non-finite); uv is then untouched. */
 int vio_cam_project(const VioCamera *cam, const float p[3], float uv[2]);
 
+/* Same, with J = d uv / d p (2x3 row-major, analytic). */
+int vio_cam_project_jac(const VioCamera *cam, const float p[3], float uv[2], float J[6]);
+
 /* Pixel uv -> unit bearing f (camera frame). Iterative inverse of the distortion (radtan:
  * Gauss-Newton on the normalized point, kb4: Newton on theta). Returns 0 if it did not
  * converge (|residual| > 1e-3 px after the iterations) or the pixel is outside the model. */

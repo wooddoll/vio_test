@@ -71,6 +71,33 @@ static void test_kb4_wide()
     CHECK(!vio_cam_project(&kUzh, behind, uv), "kb4 projects a point beyond its angle");
 }
 
+static void test_jacobian(const VioCamera &cam, const char *name)
+{
+    // analytic d uv / d p against central differences in double-ish steps
+    double emax = 0, jmax = 0;
+    for (int i = 0; i < 50; i++) {
+        const float th = 0.02f * i, ph = 0.7f * i;
+        float p[3] = {2.0f * std::sin(th) * std::cos(ph), 2.0f * std::sin(th) * std::sin(ph), 2.0f * std::cos(th)};
+        if (i == 0) p[0] = p[1] = 0.0f;
+        float uv[2], J[6];
+        if (!vio_cam_project_jac(&cam, p, uv, J)) continue;
+        for (int a = 0; a < 3; a++) {
+            const float h = 1e-3f;
+            float pp[3] = {p[0], p[1], p[2]}, pm[3] = {p[0], p[1], p[2]}, up[2], um[2];
+            pp[a] += h;
+            pm[a] -= h;
+            if (!vio_cam_project(&cam, pp, up) || !vio_cam_project(&cam, pm, um)) continue;
+            for (int r = 0; r < 2; r++) {
+                const double num = (up[r] - um[r]) / (2.0 * h);
+                emax = std::fmax(emax, std::fabs(num - J[3 * r + a]));
+                jmax = std::fmax(jmax, std::fabs(num));
+            }
+        }
+    }
+    std::printf("%s: projection Jacobian vs central differences, max |dJ| %.2e (max |J| %.1f)\n", name, emax, jmax);
+    CHECK(emax < 2e-3 * jmax, "%s Jacobian", name);
+}
+
 static void rot_of(const double *axis, double ang, float *R)
 {
     const double c = std::cos(ang), s = std::sin(ang), C = 1 - c, x = axis[0], y = axis[1], z = axis[2];
@@ -178,6 +205,8 @@ int main()
     test_roundtrip(kEuroc, "radtan (EuRoC)");
     test_roundtrip(kUzh, "kb4 (UZH-FPV)");
     test_kb4_wide();
+    test_jacobian(kEuroc, "radtan (EuRoC)");
+    test_jacobian(kUzh, "kb4 (UZH-FPV)");
     test_gyro();
     test_predict(kEuroc, "radtan (EuRoC)");
     test_predict(kUzh, "kb4 (UZH-FPV)");
