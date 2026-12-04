@@ -1,0 +1,148 @@
+// E8 pipeline, estimator (reports/E8.md 3.5, 3.6): keyframe-only visual-inertial sliding
+// window on core's BA and marginalization, with the linear visual-inertial initialization.
+//
+// Per frame: frontend -> IMU propagation from the newest keyframe state (the output pose until
+// M4 adds the per-frame pose-only tracker) -> keyframe decision. Per keyframe: marginalize the
+// oldest keyframe when the window is full -> add the keyframe -> triangulate new tracks ->
+// BA (IMU factors between consecutive keyframes, prior, shared bias) -> write back.
+#ifndef VIO_PIPELINE_ESTIMATOR_H
+#define VIO_PIPELINE_ESTIMATOR_H
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "frontend.h"
+#include "imu_hist.h"
+#include "keyframes.h"
+#include "vi_init.h"
+#include "vio/ba.h"
+
+namespace vio {
+namespace pipe {
+
+struct EstimatorOptions {
+    FrontendOptions fe;
+    KfOptions kf;
+    InitOptions init;
+    // initialization gates (reports/E8.md 8, M3: from the init harness on 11 sequences)
+    double init_max_rms_px = 1.5;
+    double init_max_cond = 50.0;
+    int init_min_points = 30;
+    double init_min_path_m = 0.2;     // the window must move (scale and depths observable)
+    double init_ba_max_rms_px = 2.0;   // after the refinement BA
+    double init_sigma_ba = 0.2, init_sigma_bg = 0.02;  // bias prior at initialization
+    double init_max_ba = 0.5;          // |ba| after the refinement BA
+    // static initialization (reports/E8.md 3.6): IMU still over static_window s and the image
+    // still (mean track motion per frame below static_px) for as long
+    bool static_init = true;
+    double static_window = 1.0;
+    double static_acc_std = 0.1;    // m/s^2, norm of the per-axis standard deviations
+    double static_gyr_std = 0.01;   // rad/s
+    double static_px = 0.5;         // px per frame
+    double static_sigma_bg = 0.005, static_sigma_v = 0.02;
+    bool zero_velocity_hold = true;  // while still: newest keyframe moved to the frame, v = 0, no IMU propagation
+    double hold_window = 0.3;        // s of image stillness before the hold starts
+    double hold_px = 0.3;            // px per frame (mean track motion)
+    // VINS-style per-sample noise (yaml of the comparison runs)
+    double acc_n = 0.1, gyr_n = 0.01, acc_w = 0.001, gyr_w = 0.0001;
+    double g_norm = 9.81007;
+    double kf_min_interval = 0.1;  // s: keyframes at most 10 Hz (VINS estimator rate)
+    // solver (baseline configuration of the VINS adapter runs, scripts/run_kidnap.sh BASE)
+    int iters = 10;
+    double huber_px = 1.5;
+    int free_gauge = 2;
+    int marg_sqrt = 1;
+    int gauge_project = 3;  // FEJ projection (reports/eval_rpe.md gauge study, 2026-12-04)
+    // failure (M3: plain reset; M4 adds health)
+    double max_speed = 10.0;  // m/s
+    double max_bias_a = 1.0, max_bias_g = 0.5;
+};
+
+enum class EstState { INIT, VIO };
+
+struct EstFrameOut {
+    bool have_pose = false;
+    double t = 0;
+    double q_wb[4] = {1, 0, 0, 0};  // w x y z
+    double p[3] = {0, 0, 0}, v[3] = {0, 0, 0};
+    bool is_kf = false;
+    int n_track = 0, n_landmarks = 0;
+    // last solve
+    int ba_status = 0, ba_iters = 0, ba_points = 0, ba_obs = 0, prior_dim = 0;
+    double ba_initial = 0, ba_final = 0, t_ba_ms = 0, t_marg_ms = 0, t_fe_ms = 0;
+    bool marginalized = false;
+    bool reset = false;          // a failure reset the estimator in this frame
+    bool initialized_now = false;
+    int init_kind = 0;           // 1 dynamic, 2 static (with initialized_now)
+    bool hold = false;           // zero-velocity hold in this frame
+};
+
+class Estimator {
+public:
+    Estimator(const VioCamera &cam, const double T_bc[16], double imu_rate, const EstimatorOptions &o);
+    ~Estimator();
+    void process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out);
+    EstState state() const { return st_; }
+    // event log lines (failure / init), drained by the runner
+    std::vector<std::string> &events() { return ev_; }
+    int n_resets() const { return n_resets_; }
+    // window keyframes (time, body pose) after the latest accepted initialization's BA
+    const std::vector<std::pair<double, Pose>> &init_window() const { return init_win_; }
+
+private:
+    struct KfState {
+        double v[3];
+        float ba[3], bg[3];
+    };
+    void reset(const char *why, double t);
+    bool try_init(double t);
+    bool try_static_init(double t, const FrameObs &fo);
+    bool imu_still(double t, double window, double *acc_std, double *gyr_std, double ma[3], double mg[3]) const;
+    void set_bias_prior(double sig_ba, double sig_bg, double sig_v);
+    bool solve(EstFrameOut *out, bool init_ba);
+    bool marginalize_oldest(EstFrameOut *out);
+    void build_problem();
+    bool preint_window();  // IMU factors between consecutive keyframes at the current biases
+    bool propagate(double t, double R_wb[9], double p[3], double v[3]);
+    Pose body_of(int i) const;
+    bool sane() const;
+
+    VioCamera cam_;
+    double T_bc_[16];
+    Pose Tbc_, Tcb_;
+    float R_bc_f_[9], p_bc_f_[3];
+    EstimatorOptions o_;
+    ImuNoise noise_;
+    Frontend fe_;
+    KeyframeManager km_;
+    ImuHistory ih_;
+    EstState st_ = EstState::INIT;
+    std::vector<KfState> ks_;           // parallel to the keyframe window (VIO)
+    std::vector<ImuFactor> imu_;        // between window keyframes i-1, i (VIO)
+    double Rg_[9];                      // INIT: gyro-integrated rotation (bias estimate bg_init_)
+    float bg_init_[3] = {0, 0, 0};
+    double t_last_ = -1.0, t_init_ = 0.0;
+    long frame_ = 0;
+    // BA problem buffers
+    std::vector<uint8_t> host_;
+    std::vector<float> px_, py_, ou_, ov_, rho_;
+    std::vector<int32_t> begin_;
+    std::vector<uint8_t> okf_;
+    std::vector<int> pid_;              // landmark id of each problem point
+    BaState bs_;
+    BaPrior prior_;
+    bool have_prior_ = false;
+    std::vector<unsigned char> mem_;
+    std::vector<std::string> ev_;
+    int n_resets_ = 0;
+    std::vector<std::pair<double, Pose>> init_win_;
+    // image stillness: previous frame tracks and the time the image became still
+    std::unordered_map<int, std::pair<float, float>> prev_uv_;
+    double still_since_ = -1.0, hold_since_ = -1.0;
+};
+
+}  // namespace pipe
+}  // namespace vio
+#endif

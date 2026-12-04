@@ -27,6 +27,7 @@ struct KfOptions {
     float min_tracked_ratio = 0.5f; // KF when fewer of the last KF's tracks survive
     int min_tracked = 40;
     double max_interval = 1.0;      // s, bounds the preintegration interval
+    double min_interval = 0.0;      // s, no keyframe sooner (except when tracking collapses)
     // landmark acceptance
     float tri_min_parallax_deg = 1.0f;
     float tri_max_rms_px = 1.5f;
@@ -64,15 +65,26 @@ public:
     explicit KeyframeManager(const KfOptions &o) : opt_(o) {}
     // R_wc of the current frame is needed to compensate the rotation in the parallax test.
     KfDecision decide(const FrameObs &fo, const Pose &T_wc) const;
-    // Insert the frame as a keyframe and (re)triangulate the tracks seen in >= 2 window KFs.
-    void add_keyframe(long index, const FrameObs &fo, const Pose &T_wc);
+    // Insert the frame as a keyframe and triangulate the tracks seen in >= 2 window KFs
+    // (all of them when retriangulate_all, else only the tracks without a landmark). With
+    // auto_pop the oldest keyframe is dropped when the window is over its size; otherwise the
+    // caller pops it (after marginalizing it).
+    void add_keyframe(long index, const FrameObs &fo, const Pose &T_wc, bool auto_pop = true, bool retriangulate_all = true);
+    void pop_oldest() { if (!win_.empty()) win_.pop_front(); }
+    // Move the newest keyframe to this frame (time and observations), pose unchanged: the
+    // device is still (zero-velocity hold).
+    void refresh_newest(long index, const FrameObs &fo);
+    void set_pose(int i, const Pose &T_wc) { win_[i].T_wc = T_wc; }
+    void set_landmark(int id, const float X[3], int n_kf);
+    void erase_landmark(int id) { lm_.erase(id); }
+    void clear() { win_.clear(); lm_.clear(); }
     const std::deque<Keyframe> &window() const { return win_; }
     const std::unordered_map<int, Landmark> &landmarks() const { return lm_; }
     int tri_attempts() const { return tri_try_; }
     int tri_accepted() const { return tri_ok_; }
 
 private:
-    void triangulate();
+    void triangulate(bool all);
     KfOptions opt_;
     std::deque<Keyframe> win_;
     std::unordered_map<int, Landmark> lm_;

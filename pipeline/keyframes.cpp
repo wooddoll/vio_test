@@ -97,21 +97,40 @@ KfDecision KeyframeManager::decide(const FrameObs &fo, const Pose &T_wc) const
     if (d.common < opt_.min_tracked || d.common < opt_.min_tracked_ratio * (float)k.obs.size()) d.reason |= 2;
     if (fo.t - k.t >= opt_.max_interval) d.reason |= 4;
     d.is_kf = d.reason != 0;
+    // rate limit; a collapse of the tracks (under a quarter of the minimum) still makes one
+    if (d.is_kf && fo.t - k.t < opt_.min_interval && d.common >= opt_.min_tracked / 4) d.is_kf = false;
     return d;
 }
 
-void KeyframeManager::add_keyframe(long index, const FrameObs &fo, const Pose &T_wc)
+void KeyframeManager::refresh_newest(long index, const FrameObs &fo)
+{
+    if (win_.empty()) return;
+    Keyframe &k = win_.back();
+    k.index = index, k.t = fo.t;
+    k.obs.clear();
+    for (const auto &o : fo.obs) k.obs.push_back({o.id, o.x, o.y});
+}
+
+void KeyframeManager::set_landmark(int id, const float X[3], int n_kf)
+{
+    Landmark &L = lm_[id];
+    for (int a = 0; a < 3; a++) L.X[a] = X[a];
+    L.n_kf = n_kf;
+    L.last_kf = win_.empty() ? -1 : win_.back().index;
+}
+
+void KeyframeManager::add_keyframe(long index, const FrameObs &fo, const Pose &T_wc, bool auto_pop, bool retriangulate_all)
 {
     Keyframe k;
     k.index = index, k.t = fo.t, k.T_wc = T_wc;
     k.obs.reserve(fo.obs.size());
     for (const auto &o : fo.obs) k.obs.push_back({o.id, o.x, o.y});
     win_.push_back(std::move(k));
-    while ((int)win_.size() > opt_.window) win_.pop_front();
-    triangulate();
+    while (auto_pop && (int)win_.size() > opt_.window) win_.pop_front();
+    triangulate(retriangulate_all);
 }
 
-void KeyframeManager::triangulate()
+void KeyframeManager::triangulate(bool all)
 {
     // views of each track in the window
     struct Views {
@@ -132,12 +151,16 @@ void KeyframeManager::triangulate()
             v.f[v.n][0] = o.x / nn, v.f[v.n][1] = o.y / nn, v.f[v.n][2] = 1.0f / nn;
             v.n++;
         }
-    // drop landmarks no longer observed at the newest KF (out of the window's live set)
+    // drop landmarks no window keyframe observes any more
+    std::unordered_map<int, char> seen;
+    for (const auto &k : win_)
+        for (const auto &o : k.obs) seen[o.id] = 1;
     for (auto it = lm_.begin(); it != lm_.end();)
-        it = tv.count(it->first) ? std::next(it) : lm_.erase(it);
+        it = seen.count(it->first) ? std::next(it) : lm_.erase(it);
     for (auto &e : tv) {
         Views &v = e.second;
         if (v.n < 2) continue;
+        if (!all && lm_.count(e.first)) continue;
         float R[VIO_TRI_MAX_VIEWS][9], p[VIO_TRI_MAX_VIEWS][3];
         for (int j = 0; j < v.n; j++) {
             const Pose &T = win_[v.kf[j]].T_wc;

@@ -1,0 +1,701 @@
+#include "estimator.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+
+#include "geom.h"
+
+namespace vio {
+namespace pipe {
+namespace {
+
+double ms_since(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+Pose inverse(const Pose &T)
+{
+    Pose I;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) I.R[3 * r + c] = T.R[3 * c + r];
+    g3::mv(I.R, T.p, I.p);
+    for (double &x : I.p) x = -x;
+    return I;
+}
+
+void quat_of(const double *R, double *q)  // w x y z
+{
+    const double tr = R[0] + R[4] + R[8];
+    if (tr > 0) {
+        const double s = std::sqrt(tr + 1.0) * 2;
+        q[0] = 0.25 * s, q[1] = (R[7] - R[5]) / s, q[2] = (R[2] - R[6]) / s, q[3] = (R[3] - R[1]) / s;
+    } else if (R[0] > R[4] && R[0] > R[8]) {
+        const double s = std::sqrt(1.0 + R[0] - R[4] - R[8]) * 2;
+        q[0] = (R[7] - R[5]) / s, q[1] = 0.25 * s, q[2] = (R[1] + R[3]) / s, q[3] = (R[2] + R[6]) / s;
+    } else if (R[4] > R[8]) {
+        const double s = std::sqrt(1.0 + R[4] - R[0] - R[8]) * 2;
+        q[0] = (R[2] - R[6]) / s, q[1] = (R[1] + R[3]) / s, q[2] = 0.25 * s, q[3] = (R[5] + R[7]) / s;
+    } else {
+        const double s = std::sqrt(1.0 + R[8] - R[0] - R[4]) * 2;
+        q[0] = (R[3] - R[1]) / s, q[1] = (R[2] + R[6]) / s, q[2] = (R[5] + R[7]) / s, q[3] = 0.25 * s;
+    }
+}
+
+}  // namespace
+
+Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rate, const EstimatorOptions &o)
+    : cam_(cam), o_(o), fe_(cam, T_bc, o.fe), km_(o.kf), mem_(32u << 20)
+{
+    KfOptions ko = o.kf;
+    ko.min_interval = o.kf_min_interval;
+    km_ = KeyframeManager(ko);
+    std::memcpy(T_bc_, T_bc, sizeof T_bc_);
+    Tbc_ = pose_from_T(T_bc);
+    Tcb_ = inverse(Tbc_);
+    for (int i = 0; i < 9; i++) R_bc_f_[i] = (float)Tbc_.R[i];
+    for (int i = 0; i < 3; i++) p_bc_f_[i] = (float)Tbc_.p[i];
+    noise_ = noise_from_vins(o.acc_n, o.gyr_n, o.acc_w, o.gyr_w, imu_rate);
+    g3::eye(Rg_);
+    std::memset(&bs_, 0, sizeof bs_);
+    std::memset(&prior_, 0, sizeof prior_);
+}
+
+Estimator::~Estimator() = default;
+
+Pose Estimator::body_of(int i) const { return compose(km_.window()[i].T_wc, Tcb_); }
+
+void Estimator::reset(const char *why, double t)
+{
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "core backend: failure detected at %.6f (%s), reset\n", t, why);
+    ev_.push_back(buf);
+    if (!ks_.empty()) std::memcpy(bg_init_, ks_.back().bg, sizeof bg_init_);
+    st_ = EstState::INIT;
+    km_.clear();
+    ks_.clear();
+    imu_.clear();
+    have_prior_ = false;
+    g3::eye(Rg_);
+    n_resets_++;
+}
+
+bool Estimator::sane() const
+{
+    for (const auto &k : ks_) {
+        const double vn = g3::norm(k.v);
+        double na = 0, ng = 0;
+        for (int a = 0; a < 3; a++) na += k.ba[a] * k.ba[a], ng += k.bg[a] * k.bg[a];
+        if (!std::isfinite(vn) || !std::isfinite(na) || !std::isfinite(ng)) return false;
+        if (vn > o_.max_speed || std::sqrt(na) > o_.max_bias_a || std::sqrt(ng) > o_.max_bias_g) return false;
+    }
+    return true;
+}
+
+bool Estimator::preint_window()
+{
+    const auto &W = km_.window();
+    imu_.resize(W.size() > 0 ? W.size() - 1 : 0);
+    for (size_t i = 0; i + 1 < W.size(); i++) {
+        imu_[i].kf_i = (int)i, imu_[i].kf_j = (int)i + 1;
+        if (!ih_.preintegrate(W[i].t, W[i + 1].t, ks_[i].ba, ks_[i].bg, noise_, &imu_[i].pre)) return false;
+    }
+    return true;
+}
+
+bool Estimator::propagate(double t, double R[9], double p[3], double v[3])
+{
+    const auto &W = km_.window();
+    if (W.empty()) return false;
+    const int n = (int)W.size() - 1;
+    const Pose Tb = body_of(n);
+    const KfState &k = ks_[n];
+    const double dt = t - W[n].t;
+    if (dt <= 1e-6) {
+        std::memcpy(R, Tb.R, sizeof(double) * 9);
+        std::memcpy(p, Tb.p, sizeof(double) * 3);
+        std::memcpy(v, k.v, sizeof(double) * 3);
+        return true;
+    }
+    ImuPreint P;
+    if (!ih_.preintegrate(W[n].t, t, k.ba, k.bg, noise_, &P, false)) return false;
+    double dR[9], dp[3], dv[3], Rdp[3], Rdv[3];
+    for (int i = 0; i < 9; i++) dR[i] = P.dR[i];
+    for (int i = 0; i < 3; i++) dp[i] = P.dp[i], dv[i] = P.dv[i];
+    g3::mm(Tb.R, dR, R);
+    g3::mv(Tb.R, dp, Rdp);
+    g3::mv(Tb.R, dv, Rdv);
+    const double G[3] = {0, 0, o_.g_norm};
+    for (int a = 0; a < 3; a++) {
+        v[a] = k.v[a] + Rdv[a] - G[a] * dt;
+        p[a] = Tb.p[a] + k.v[a] * dt - 0.5 * G[a] * dt * dt + Rdp[a];
+    }
+    return true;
+}
+
+void Estimator::build_problem()
+{
+    const auto &W = km_.window();
+    const auto &L = km_.landmarks();
+    const int N = (int)W.size();
+    struct View {
+        int k;
+        float x, y;
+    };
+    std::unordered_map<int, std::vector<View>> views;
+    for (int k = 0; k < N; k++)
+        for (const auto &o : W[k].obs)
+            if (L.count(o.id)) views[o.id].push_back({k, o.x, o.y});
+    struct Cand {
+        int id, n;
+    };
+    std::vector<Cand> cand;
+    for (auto &e : views)
+        if (e.second.size() >= 2) cand.push_back({e.first, (int)e.second.size()});
+    std::sort(cand.begin(), cand.end(), [](const Cand &a, const Cand &b) { return a.n != b.n ? a.n > b.n : a.id < b.id; });
+    host_.clear(), px_.clear(), py_.clear(), rho_.clear(), begin_.clear(), okf_.clear(), ou_.clear(), ov_.clear(), pid_.clear();
+    begin_.push_back(0);
+    for (const auto &c : cand) {
+        if ((int)host_.size() >= VIO_MAX_LANDMARKS) break;
+        const auto &vs = views[c.id];
+        const Landmark &lm = L.at(c.id);
+        const Pose &Th = W[vs[0].k].T_wc;
+        float x, y;
+        if (!project_norm(Th, lm.X, &x, &y)) continue;
+        double d[3] = {lm.X[0] - Th.p[0], lm.X[1] - Th.p[1], lm.X[2] - Th.p[2]}, cpt[3];
+        g3::mtv(Th.R, d, cpt);
+        if (!(cpt[2] > 0.05)) continue;
+        host_.push_back((uint8_t)vs[0].k);
+        px_.push_back(vs[0].x), py_.push_back(vs[0].y);
+        rho_.push_back((float)(1.0 / cpt[2]));
+        pid_.push_back(c.id);
+        for (size_t m = 1; m < vs.size(); m++) okf_.push_back((uint8_t)vs[m].k), ou_.push_back(vs[m].x), ov_.push_back(vs[m].y);
+        begin_.push_back((int32_t)okf_.size());
+    }
+    for (int k = 0; k < N; k++) {
+        const Pose &T = W[k].T_wc;
+        double t[3];
+        for (int i = 0; i < 9; i++) bs_.R[k][i] = (float)T.R[3 * (i % 3) + i / 3];  // R_cw = R_wc^T
+        g3::mtv(T.R, T.p, t);
+        for (int i = 0; i < 3; i++) bs_.t[k][i] = (float)(-t[i]);
+        for (int i = 0; i < 3; i++) bs_.v[k][i] = (float)ks_[k].v[i], bs_.ba[k][i] = ks_[k].ba[i], bs_.bg[k][i] = ks_[k].bg[i];
+    }
+    static float no_points = 0.0f;  // the solver wants a non-null array also without points
+    bs_.inv_depth = rho_.empty() ? &no_points : rho_.data();
+}
+
+namespace {
+void fill_problem(BaProblem *P, int N, const std::vector<uint8_t> &host, const std::vector<float> &px, const std::vector<float> &py,
+                  const std::vector<int32_t> &begin, const std::vector<uint8_t> &okf, const std::vector<float> &ou,
+                  const std::vector<float> &ov, const std::vector<ImuFactor> &imu, double g, const float *Rbc, const float *pbc,
+                  float focal, const BaPrior *prior)
+{
+    std::memset(P, 0, sizeof *P);
+    P->num_kf = N;
+    P->num_points = (int)host.size();
+    P->num_obs = (int)okf.size();
+    P->point_host = host.data();
+    P->point_x = px.data();
+    P->point_y = py.data();
+    P->point_obs_begin = begin.data();
+    P->obs_kf = okf.data();
+    P->obs_u = ou.data();
+    P->obs_v = ov.data();
+    P->num_imu = (int)imu.size();
+    P->imu = imu.data();
+    P->gravity[0] = 0, P->gravity[1] = 0, P->gravity[2] = (float)g;
+    std::memcpy(P->R_bc, Rbc, sizeof(float) * 9);
+    std::memcpy(P->p_bc, pbc, sizeof(float) * 3);
+    P->vision_weight = focal / 1.5f;
+    P->imu_shared_bias = 1;
+    P->prior = prior;
+}
+}  // namespace
+
+bool Estimator::solve(EstFrameOut *out, bool init_ba)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    build_problem();
+    const int N = (int)km_.window().size();
+    BaProblem P;
+    fill_problem(&P, N, host_, px_, py_, begin_, okf_, ou_, ov_, imu_, o_.g_norm, R_bc_f_, p_bc_f_, o_.kf.focal,
+                 have_prior_ ? &prior_ : nullptr);
+    BaOptions opt;
+    ba_default_options(&opt);
+    opt.max_iterations = init_ba ? 30 : o_.iters;
+    opt.huber_delta = (float)(o_.huber_px / o_.kf.focal);
+    opt.fixed_kf = 0;
+    opt.free_gauge = have_prior_ ? o_.free_gauge : 0;
+    VioArena arena;
+    vio_arena_init(&arena, mem_.data(), mem_.size());
+    BaReport rep;
+    const int st = ba_solve(&P, &bs_, &arena, &opt, &rep);
+    out->ba_status = st;
+    out->ba_iters = rep.iterations;
+    out->ba_points = P.num_points;
+    out->ba_obs = P.num_obs;
+    out->ba_initial = rep.initial_sse;
+    out->ba_final = rep.final_sse;
+    out->prior_dim = have_prior_ ? prior_.dim : 0;
+    if (st < 0) return false;
+    // write back
+    for (int k = 0; k < N; k++) {
+        Pose T;
+        for (int i = 0; i < 9; i++) T.R[i] = bs_.R[k][3 * (i % 3) + i / 3];
+        double t[3] = {bs_.t[k][0], bs_.t[k][1], bs_.t[k][2]};
+        g3::mv(T.R, t, T.p);
+        for (double &x : T.p) x = -x;
+        km_.set_pose(k, T);
+        for (int i = 0; i < 3; i++) ks_[k].v[i] = bs_.v[k][i], ks_[k].ba[i] = bs_.ba[k][i], ks_[k].bg[i] = bs_.bg[k][i];
+    }
+    const auto &W = km_.window();
+    int n_out = 0;
+    for (size_t q = 0; q < host_.size(); q++) {
+        const Pose &Th = W[host_[q]].T_wc;
+        const double r = rho_[q];
+        const double c[3] = {px_[q] / r, py_[q] / r, 1.0 / r};
+        double Xw[3];
+        g3::mv(Th.R, c, Xw);
+        float X[3];
+        for (int a = 0; a < 3; a++) X[a] = (float)(Xw[a] + Th.p[a]);
+        // outlier rejection: mean reprojection error over the target observations
+        double e = 0;
+        int ne = 0;
+        for (int m = begin_[q]; m < begin_[q + 1]; m++) {
+            float x, y;
+            if (!project_norm(W[okf_[m]].T_wc, X, &x, &y)) {
+                e += 1e3, ne++;
+                continue;
+            }
+            e += o_.kf.focal * std::sqrt((x - ou_[m]) * (x - ou_[m]) + (y - ov_[m]) * (y - ov_[m]));
+            ne++;
+        }
+        if (ne > 0 && e / ne > 3.0) {
+            km_.erase_landmark(pid_[q]);
+            n_out++;
+            continue;
+        }
+        km_.set_landmark(pid_[q], X, begin_[q + 1] - begin_[q] + 1);
+    }
+    (void)n_out;
+    // re-preintegrate when the biases moved from the linearization point (VINS thresholds)
+    bool repre = false;
+    for (const auto &f : imu_) {
+        const KfState &k = ks_[f.kf_i];
+        for (int a = 0; a < 3; a++) {
+            repre |= std::fabs(k.ba[a] - f.pre.ba[a]) > 0.1f;
+            repre |= std::fabs(k.bg[a] - f.pre.bg[a]) > 0.01f;
+        }
+    }
+    if (repre && !preint_window()) return false;
+    out->t_ba_ms = ms_since(t0);
+    if (std::getenv("E8_DEBUG") && W.back().t - t_init_ < std::atof(std::getenv("E8_DEBUG"))) {
+        char buf[300];
+        const KfState &k = ks_.back();
+        std::snprintf(buf, sizeof buf,
+                      "estimator dbg: t %.3f N %d pts %d obs %d prior %d st %d it %d sse %.1f -> %.1f (imu %.1f prior %.1f) |v| %.2f ba %.3f %.3f %.3f out %d\n",
+                      W.back().t - t_init_, N, P.num_points, P.num_obs, have_prior_ ? prior_.dim : 0, st, rep.iterations, rep.initial_sse,
+                      rep.final_sse, rep.final_imu_sse, rep.final_prior_sse, g3::norm(k.v), k.ba[0], k.ba[1], k.ba[2], n_out);
+        ev_.push_back(buf);
+    }
+    return true;
+}
+
+bool Estimator::marginalize_oldest(EstFrameOut *out)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    build_problem();
+    const int N = (int)km_.window().size();
+    BaProblem P;
+    fill_problem(&P, N, host_, px_, py_, begin_, okf_, ou_, ov_, imu_, o_.g_norm, R_bc_f_, p_bc_f_, o_.kf.focal,
+                 have_prior_ ? &prior_ : nullptr);
+    BaOptions opt;
+    ba_default_options(&opt);
+    opt.huber_delta = (float)(o_.huber_px / o_.kf.focal);
+    opt.fixed_kf = 0;
+    opt.free_gauge = have_prior_ ? o_.free_gauge : 0;
+    BaMargOptions mo;
+    ba_marg_default_options(&mo);
+    mo.sqrt = o_.marg_sqrt;
+    mo.gauge_project = o_.gauge_project;
+    static BaPrior outp;  // large; single-threaded runner
+    BaMargReport mr;
+    VioArena arena;
+    vio_arena_init(&arena, mem_.data(), mem_.size());
+    ba_marginalize(&P, &bs_, &opt, 0, &mo, &outp, &arena, &mr);
+    if (mr.status == -4) {  // non-finite: retry without projection, then information form
+        BaMargOptions m2 = mo;
+        m2.gauge_project = 0;
+        ba_marginalize(&P, &bs_, &opt, 0, &m2, &outp, &arena, &mr);
+        if (mr.status != 0) {
+            m2 = mo;
+            m2.sqrt = 0;
+            m2.clean = 2;
+            ba_marginalize(&P, &bs_, &opt, 0, &m2, &outp, &arena, &mr);
+        }
+    }
+    bool ok = mr.status == 0;
+    if (ok) {
+        for (int i = 0; i < outp.num_kf; i++) outp.kf[i]--;
+        const auto &W = km_.window();
+        if (outp.shared_bias &&
+            (ba_prior_bias_walk(&outp, (float)(W[1].t - W[0].t), noise_.acc_w, noise_.gyr_w, &arena) != 0 || !ba_prior_finite(&outp)))
+            ok = false;
+    }
+    if (ok) {
+        // drop the constant (sum of all marginalized residuals): it does not change the solution,
+        // and in float32 a large one coarsens cost differences and the relative stop test
+        if (outp.has_sqrt) {
+            outp.c -= outp.c0;
+            outp.c0 = 0.0f;
+        } else {
+            outp.c = 0.0f;
+        }
+        std::memcpy(&prior_, &outp, sizeof(BaPrior));
+        have_prior_ = true;
+    } else {
+        have_prior_ = false;
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "estimator: marginalization failed (%d), prior dropped\n", mr.status);
+        ev_.push_back(buf);
+    }
+    km_.pop_oldest();
+    ks_.erase(ks_.begin());
+    if (!imu_.empty()) imu_.erase(imu_.begin());
+    for (auto &f : imu_) f.kf_i--, f.kf_j--;
+    out->marginalized = ok;
+    out->t_marg_ms = ms_since(t0);
+    return ok;
+}
+
+// Prior on keyframe 0 of the current problem (bs_ must hold the state): shared biases and,
+// with sig_v > 0, the velocity; square-root and information form.
+void Estimator::set_bias_prior(double sig_ba, double sig_bg, double sig_v)
+{
+    std::memset(&prior_, 0, sizeof prior_);
+    prior_.num_kf = 1;
+    prior_.kf[0] = 0;
+    prior_.vi = 1;
+    prior_.shared_bias = 1;
+    prior_.dim = 15;
+    std::memcpy(prior_.R_lin[0], bs_.R[0], sizeof(float) * 9);
+    std::memcpy(prior_.t_lin[0], bs_.t[0], sizeof(float) * 3);
+    std::memcpy(prior_.v_lin[0], bs_.v[0], sizeof(float) * 3);
+    std::memcpy(prior_.ba_lin[0], bs_.ba[0], sizeof(float) * 3);
+    std::memcpy(prior_.bg_lin[0], bs_.bg[0], sizeof(float) * 3);
+    prior_.has_sqrt = 1;
+    // information order: [pose 6, v 3] then the shared bias 6; square-root order: bias first
+    for (int a = 0; a < 6; a++) {
+        const double sig = a < 3 ? sig_ba : sig_bg;
+        prior_.R[a * 15 + a] = (float)(1.0 / sig);
+        prior_.H[(9 + a) * 15 + 9 + a] = (float)(1.0 / (sig * sig));
+    }
+    if (sig_v > 0)
+        for (int a = 0; a < 3; a++) {
+            prior_.R[(12 + a) * 15 + 12 + a] = (float)(1.0 / sig_v);
+            prior_.H[(6 + a) * 15 + 6 + a] = (float)(1.0 / (sig_v * sig_v));
+        }
+    have_prior_ = true;
+}
+
+// IMU stillness over [t - window, t]: standard deviations (norm over the axes) under the
+// static thresholds; the means are returned for the static initialization.
+bool Estimator::imu_still(double t, double window, double *acc_std, double *gyr_std, double ma[3], double mg[3]) const
+{
+    const auto &S = ih_.samples();
+    double sa[3] = {0, 0, 0}, sg[3] = {0, 0, 0};
+    for (int a = 0; a < 3; a++) ma[a] = mg[a] = 0;
+    int n = 0;
+    for (const auto &x : S) {
+        if (x.t < t - window || x.t > t) continue;
+        for (int a = 0; a < 3; a++)
+            ma[a] += x.acc[a], mg[a] += x.gyr[a], sa[a] += (double)x.acc[a] * x.acc[a], sg[a] += (double)x.gyr[a] * x.gyr[a];
+        n++;
+    }
+    if (n < 10 || S.empty() || S.front().t > t - window + 0.02) return false;
+    double va = 0, vg = 0;
+    for (int a = 0; a < 3; a++) {
+        ma[a] /= n, mg[a] /= n;
+        va += std::max(0.0, sa[a] / n - ma[a] * ma[a]);
+        vg += std::max(0.0, sg[a] / n - mg[a] * mg[a]);
+    }
+    *acc_std = std::sqrt(va), *gyr_std = std::sqrt(vg);
+    return *acc_std <= o_.static_acc_std && *gyr_std <= o_.static_gyr_std;
+}
+
+// Static initialization: gravity direction and gyro bias from the IMU mean over the still
+// window, zero velocity; the window starts with this one keyframe and grows as the device moves.
+bool Estimator::try_static_init(double t, const FrameObs &fo)
+{
+    double ma[3], mg[3], sda = 0, sdg = 0;
+    if (!imu_still(t, o_.static_window, &sda, &sdg, ma, mg)) return false;
+    // body pose: R_wb a_mean along +z (the accelerometer at rest reads up), yaw 0
+    const double ez[3] = {0, 0, 1};
+    double Rwb[9], Rz[9], tmp[9];
+    g3::rot_between(ma, ez, Rwb);
+    g3::rot_z(-g3::yaw_of(Rwb), Rz);
+    g3::mm(Rz, Rwb, tmp);
+    Pose Tb;
+    std::memcpy(Tb.R, tmp, sizeof tmp);
+    Tb.p[0] = Tb.p[1] = Tb.p[2] = 0;
+    km_.clear();
+    km_.add_keyframe(frame_, fo, compose(Tb, Tbc_), false, false);
+    ks_.assign(1, KfState{});
+    for (int a = 0; a < 3; a++) ks_[0].v[a] = 0, ks_[0].ba[a] = 0, ks_[0].bg[a] = (float)mg[a];
+    imu_.clear();
+    build_problem();
+    set_bias_prior(o_.init_sigma_ba, o_.static_sigma_bg, o_.static_sigma_v);
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "estimator: static init at %.6f: acc std %.3f gyr std %.4f bg %.4f %.4f %.4f |a| %.3f\n", t, sda,
+                  sdg, mg[0], mg[1], mg[2], g3::norm(ma));
+    ev_.push_back(buf);
+    st_ = EstState::VIO;
+    t_init_ = t;
+    init_win_.clear();
+    init_win_.push_back({t, Tb});
+    return true;
+}
+
+bool Estimator::try_init(double t)
+{
+    const auto &W = km_.window();
+    std::vector<InitKf> ik(W.size());
+    for (size_t i = 0; i < W.size(); i++) {
+        ik[i].t = W[i].t;
+        ik[i].obs = W[i].obs;
+        const float z[3] = {0, 0, 0};
+        if (i > 0 && !ih_.preintegrate(W[0].t, W[i].t, z, bg_init_, noise_, &ik[i].pre0, false)) return false;
+    }
+    InitOptions io = o_.init;
+    io.focal = o_.kf.focal;
+    io.g_norm = o_.g_norm;
+    InitResult r;
+    const double bgl[3] = {bg_init_[0], bg_init_[1], bg_init_[2]};
+    vi_init_linear(ik, Tbc_.R, Tbc_.p, bgl, io, &r);
+    char buf[256];
+    if (r.status != 0 || r.rms_px > o_.init_max_rms_px || r.cond > o_.init_max_cond || r.n_points < o_.init_min_points ||
+        r.path_m < o_.init_min_path_m)
+        return false;
+    // candidate state
+    std::vector<Pose> saved;
+    for (const auto &k : W) saved.push_back(k.T_wc);
+    ks_.assign(W.size(), KfState{});
+    for (size_t i = 0; i < W.size(); i++) {
+        km_.set_pose((int)i, compose(r.T_wb[i], Tbc_));
+        for (int a = 0; a < 3; a++) ks_[i].v[a] = r.v[i][a], ks_[i].ba[a] = 0.0f, ks_[i].bg[a] = (float)r.bg[a];
+    }
+    // landmarks from the linear solution
+    std::vector<int> ids;
+    for (const auto &e : km_.landmarks()) ids.push_back(e.first);
+    for (int id : ids) km_.erase_landmark(id);
+    for (const auto &e : r.X) {
+        const float X[3] = {(float)e.second[0], (float)e.second[1], (float)e.second[2]};
+        km_.set_landmark(e.first, X, 0);
+    }
+    bool ok = preint_window();
+    // weak prior on the shared biases (turn-on bias: the window alone hardly separates the
+    // accelerometer bias from a gravity tilt)
+    build_problem();
+    set_bias_prior(o_.init_sigma_ba, o_.init_sigma_bg, 0.0);
+    EstFrameOut tmp;
+    if (ok) ok = solve(&tmp, true);
+    double rms = 1e9;
+    if (ok && tmp.ba_obs > 0) {
+        // vision part of the final cost: weighted by focal / 1.5 on the normalized plane
+        const double vis = std::max(0.0, tmp.ba_final);  // includes the IMU part: an upper bound
+        rms = std::sqrt(vis / tmp.ba_obs) * 1.5;
+    }
+    double ba_n = 0;
+    for (int a = 0; a < 3; a++) ba_n += (double)ks_[0].ba[a] * ks_[0].ba[a];
+    ba_n = std::sqrt(ba_n);
+    ok = ok && sane() && rms <= o_.init_ba_max_rms_px && ba_n <= o_.init_max_ba;
+    std::snprintf(buf, sizeof buf,
+                  "estimator: init attempt at %.6f: linear rms %.2f px cond %.1f points %d parallax %.0f px path %.2f m bg %.4f %.4f %.4f g_ratio %.3f -> BA rms %.2f px |ba| %.3f: %s\n",
+                  t, r.rms_px, r.cond, r.n_points, r.parallax_px, r.path_m, r.bg[0], r.bg[1], r.bg[2], r.g_ratio, rms, ba_n, ok ? "accepted" : "rejected");
+    ev_.push_back(buf);
+    if (!ok) {
+        have_prior_ = false;
+        for (size_t i = 0; i < saved.size(); i++) km_.set_pose((int)i, saved[i]);
+        ks_.clear();
+        imu_.clear();
+        return false;
+    }
+    st_ = EstState::VIO;
+    t_init_ = t;
+    init_win_.clear();
+    for (int i = 0; i < (int)km_.window().size(); i++) init_win_.push_back({km_.window()[i].t, body_of(i)});
+    return true;
+}
+
+void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out)
+{
+    *out = EstFrameOut();
+    out->t = t;
+    frame_++;
+    for (const auto &s : imu) ih_.add(s);
+    float bg_fe[3];
+    std::memcpy(bg_fe, st_ == EstState::VIO && !ks_.empty() ? ks_.back().bg : bg_init_, sizeof bg_fe);
+    FrameObs fo;
+    const auto tf = std::chrono::steady_clock::now();
+    fe_.process(img, t, imu, bg_fe, &fo);
+    out->t_fe_ms = ms_since(tf);
+    out->n_track = (int)fo.obs.size();
+    // image stillness (static initialization)
+    {
+        double sum = 0;
+        int nm = 0;
+        std::unordered_map<int, std::pair<float, float>> cur;
+        for (const auto &o : fo.obs) {
+            cur[o.id] = {o.u, o.v};
+            auto it = prev_uv_.find(o.id);
+            if (it == prev_uv_.end()) continue;
+            sum += std::hypot(o.u - it->second.first, o.v - it->second.second);
+            nm++;
+        }
+        prev_uv_.swap(cur);
+        const bool still = nm >= 20 && sum / nm < o_.static_px;
+        if (std::getenv("E8_DEBUG_STILL") && frame_ % 10 == 0) {
+            double sa, sg, ma[3], mg[3];
+            const bool is = imu_still(t, o_.hold_window, &sa, &sg, ma, mg);
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "estimator still: t %.3f tracks %d motion %.2f px imu acc %.3f gyr %.4f (%d)\n", t - t_init_, nm,
+                          nm ? sum / nm : -1.0, sa, sg, is ? 1 : 0);
+            ev_.push_back(buf);
+        }
+        if (!still) still_since_ = -1.0;
+        else if (still_since_ < 0) still_since_ = t;
+        const bool still_hold = nm >= 20 && sum / nm < o_.hold_px;
+        if (!still_hold) hold_since_ = -1.0;
+        else if (hold_since_ < 0) hold_since_ = t;
+    }
+    if (st_ == EstState::INIT && o_.static_init && still_since_ >= 0 && t - still_since_ >= o_.static_window &&
+        try_static_init(t, fo)) {
+        out->initialized_now = true;
+        out->init_kind = 2;
+        const Pose Tw = body_of(0);
+        quat_of(Tw.R, out->q_wb);
+        std::memcpy(out->p, Tw.p, sizeof out->p);
+        out->have_pose = true;
+        out->n_landmarks = 0;
+        t_last_ = t;
+        return;
+    }
+    if (st_ == EstState::INIT) {
+        if (t_last_ > 0 && ih_.covers(t_last_, t)) {
+            ImuPreint P;
+            const float z[3] = {0, 0, 0};
+            if (ih_.preintegrate(t_last_, t, z, bg_init_, noise_, &P, false)) {
+                double dR[9], tmp[9];
+                for (int i = 0; i < 9; i++) dR[i] = P.dR[i];
+                g3::mm(Rg_, dR, tmp);
+                std::memcpy(Rg_, tmp, sizeof Rg_);
+            }
+        }
+        Pose Tb;
+        std::memcpy(Tb.R, Rg_, sizeof Rg_);
+        Tb.p[0] = Tb.p[1] = Tb.p[2] = 0;
+        const KfDecision d = km_.decide(fo, compose(Tb, Tbc_));
+        if (d.is_kf) {
+            km_.add_keyframe(frame_, fo, compose(Tb, Tbc_), true, true);
+            out->is_kf = true;
+            if ((int)km_.window().size() == o_.kf.window && ih_.covers(km_.window().front().t, t) && try_init(t)) {
+                out->initialized_now = true;
+                out->init_kind = 1;
+                const Pose Tw = body_of((int)km_.window().size() - 1);
+                quat_of(Tw.R, out->q_wb);
+                std::memcpy(out->p, Tw.p, sizeof out->p);
+                std::memcpy(out->v, ks_.back().v, sizeof out->v);
+                out->have_pose = true;
+            }
+        }
+        if (!km_.window().empty()) ih_.prune_before(km_.window().front().t - 0.05);
+    } else {
+        double R[9], p[3], v[3];
+        // image stillness only: vibration (rotors, brushes) keeps the IMU variance up while the
+        // device stands, and any rotation or translation shows in the image
+        if (o_.zero_velocity_hold && hold_since_ >= 0 && t - hold_since_ >= o_.hold_window) {
+            // zero-velocity hold: the newest keyframe follows the frame with its pose, v = 0; its
+            // IMU factor is re-preintegrated over the longer interval (no motion in it)
+            const int n = (int)km_.window().size() - 1;
+            km_.refresh_newest(frame_, fo);
+            ks_[n].v[0] = ks_[n].v[1] = ks_[n].v[2] = 0;
+            bool ok = true;
+            if (n >= 1) ok = ih_.preintegrate(km_.window()[n - 1].t, t, ks_[n - 1].ba, ks_[n - 1].bg, noise_, &imu_[n - 1].pre);
+            if (!ok) {
+                reset("preintegration (hold)", t);
+                out->reset = true;
+            } else {
+                const Pose Tw = body_of(n);
+                quat_of(Tw.R, out->q_wb);
+                std::memcpy(out->p, Tw.p, sizeof out->p);
+                out->have_pose = true;
+                out->hold = true;
+                ih_.prune_before(km_.window().front().t - 0.05);
+            }
+            out->n_landmarks = (int)km_.landmarks().size();
+            t_last_ = t;
+            return;
+        }
+        if (!propagate(t, R, p, v)) {
+            reset("propagation", t);
+            out->reset = true;
+        } else {
+            Pose Tb;
+            std::memcpy(Tb.R, R, sizeof R);
+            std::memcpy(Tb.p, p, sizeof p);
+            const Pose Twc = compose(Tb, Tbc_);
+            const KfDecision d = km_.decide(fo, Twc);
+            if (d.is_kf) {
+                out->is_kf = true;
+                if ((int)km_.window().size() >= o_.kf.window) marginalize_oldest(out);
+                KfState ns;
+                std::memcpy(ns.v, v, sizeof v);
+                std::memcpy(ns.ba, ks_.back().ba, sizeof ns.ba);
+                std::memcpy(ns.bg, ks_.back().bg, sizeof ns.bg);
+                const double t_prev = km_.window().back().t;
+                km_.add_keyframe(frame_, fo, Twc, false, false);
+                ks_.push_back(ns);
+                ImuFactor f;
+                f.kf_i = (int)km_.window().size() - 2, f.kf_j = f.kf_i + 1;
+                const bool pre_ok = ih_.preintegrate(t_prev, t, ks_[f.kf_i].ba, ks_[f.kf_i].bg, noise_, &f.pre);
+                if (pre_ok) imu_.push_back(f);
+                if (!pre_ok || !solve(out, false) || !sane()) {
+                    char why[160];
+                    double vmax = 0, amax = 0, gmax = 0;
+                    for (const auto &k : ks_) {
+                        vmax = std::max(vmax, g3::norm(k.v));
+                        const double ba[3] = {k.ba[0], k.ba[1], k.ba[2]}, bg[3] = {k.bg[0], k.bg[1], k.bg[2]};
+                        amax = std::max(amax, g3::norm(ba)), gmax = std::max(gmax, g3::norm(bg));
+                    }
+                    std::snprintf(why, sizeof why, "%s (status %d): |v| %.2f |ba| %.3f |bg| %.4f, %.2f s after init",
+                                  !pre_ok ? "preintegration" : (out->ba_status < 0 ? "solver" : "state out of range"), out->ba_status, vmax,
+                                  amax, gmax, t - t_init_);
+                    reset(why, t);
+                    out->reset = true;
+                } else {
+                    const Pose Tw = body_of((int)km_.window().size() - 1);
+                    std::memcpy(R, Tw.R, sizeof R);
+                    std::memcpy(p, Tw.p, sizeof p);
+                    std::memcpy(v, ks_.back().v, sizeof v);
+                }
+            }
+            if (!out->reset) {
+                quat_of(R, out->q_wb);
+                std::memcpy(out->p, p, sizeof out->p);
+                std::memcpy(out->v, v, sizeof out->v);
+                out->have_pose = true;
+                ih_.prune_before(km_.window().front().t - 0.05);
+            }
+        }
+    }
+    out->n_landmarks = (int)km_.landmarks().size();
+    t_last_ = t;
+}
+
+}  // namespace pipe
+}  // namespace vio

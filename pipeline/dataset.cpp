@@ -127,7 +127,8 @@ bool AslSequence::open(const std::string &dir, const Perturb &pt, std::string *e
             for (int a = 0; a < 3; a++) g.p[a] = std::atof(v[1 + a].c_str());
             for (int a = 0; a < 4; a++) g.q[a] = std::atof(v[4 + a].c_str());
             if (v.size() >= 17)
-                for (int a = 0; a < 3; a++) g.bg[a] = std::atof(v[11 + a].c_str()), g.ba[a] = std::atof(v[14 + a].c_str());
+                for (int a = 0; a < 3; a++)
+                    g.v[a] = std::atof(v[8 + a].c_str()), g.bg[a] = std::atof(v[11 + a].c_str()), g.ba[a] = std::atof(v[14 + a].c_str());
             gt_.push_back(g);
         }
     }
@@ -181,6 +182,7 @@ bool AslSequence::gt_at(double t, GtPose *out) const
     out->t = t;
     for (int i = 0; i < 3; i++) {
         out->p[i] = a.p[i] + s * (b.p[i] - a.p[i]);
+        out->v[i] = a.v[i] + s * (b.v[i] - a.v[i]);
         out->bg[i] = a.bg[i] + s * (b.bg[i] - a.bg[i]);
         out->ba[i] = a.ba[i] + s * (b.ba[i] - a.ba[i]);
     }

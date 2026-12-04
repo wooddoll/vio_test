@@ -30,6 +30,7 @@ struct GtPose {
     double t;
     double q[4];  // R_wb, w x y z
     double p[3];
+    double v[3];  // world velocity (gt_openvins columns 8-10)
     double bg[3], ba[3];
 };
 

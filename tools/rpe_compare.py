@@ -14,7 +14,7 @@ import math
 import os
 import re
 
-ROOTS = ["results/E3s5/rpe.csv", "results/E0/rpe.csv"]
+ROOTS = ["results/E3s5/rpe.csv", "results/E0/rpe.csv", "results/E8/rpe.csv"]
 
 
 def main():
