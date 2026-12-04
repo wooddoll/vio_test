@@ -201,6 +201,9 @@ int main(int argc, char **argv)
 
     vio::KltOptions ko;
     ko.fb_check = a["--fb"] == "1";
+    if (a.count("--levels")) ko.levels = std::atoi(a["--levels"].c_str());  // pyramid levels above the base
+    if (a.count("--win")) ko.win = std::atoi(a["--win"].c_str());
+    if (a.count("--fb-thr")) ko.fb_thresh = (float)std::atof(a["--fb-thr"].c_str());
     ko.detector = a["--detector"] == "fast" ? 1 : 0;
     vio::KltTracker trk(ko);
     VioHistLut lut;

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Table of tools/e4/track_bench summaries: results/E4/track/<NAME>/<mode>/<SEQ>.txt.
+epi_* (GT relative pose) are shown for EuRoC only: the UZH-FPV GT orientation is not reliable.
 
     tools/e4_track_summary.py results/E4/track/<NAME> [--keys k1,k2,...]
 """
@@ -36,7 +37,10 @@ def main():
             for m in modes:
                 p = os.path.join(a.dir, m, s + ".txt")
                 r = read(p) if os.path.exists(p) else None
-                cells.append(r.get(key, "-") if r else "error")
+                if r and key.startswith("epi") and s.startswith("indoor_"):
+                    cells.append("-")  # UZH-FPV GT orientation is an estimate: no GT-pose metrics
+                else:
+                    cells.append(r.get(key, "-") if r else "error")
             print(f"| {s} | " + " | ".join(cells) + " |")
 
 

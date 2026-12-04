@@ -35,7 +35,7 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 **우선순위 (안정성 우선 원칙에 따라)**
 1. 실데이터 검증
-   - `track_bench` 전체 실행(예측 방식 3종 + 2-point).
+   - ~~`track_bench` 전체 실행~~ (완료: FB가 붕괴의 주원인, 2-point만 + gyro 권고).
    - OpenLORIS 시간 동기화 확인과 VINS 기준선.
 2. 지상 로봇 안정성
    - 휠 odom 불일치 실패 감지.
@@ -175,7 +175,9 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 ## E4 frontend (dev_plan E4에 반영됨)
 
-- [ ] **(리뷰 1순위) `track_bench` 전체 실행:** EuRoC 11 + UZH-FPV, 예측 none / cv / gyro × FB만 / FB + 2-point(`--r2 1`). `scripts/run_track_bench.sh <NAME> all`. 결과는 `reports/E4.md` track_bench 절. 지금까지 합성 검증뿐이다
+- [x] **(리뷰 1순위) `track_bench` 전체 실행**(2026-12-04, `reports/E4.md`): 피라미드 3단에서는 예측 방식의 차이가 없다. FB(1 px)는 매 프레임 트랙의 8.6%를 버려 붕괴 프레임(트랙 < 50) 43.6회/시퀀스. 2-point만(gyro, FB 끔)이면 붕괴 2.2회, 트랙 1.3~1.5배, epi > 2 px 3.7% → 0.9%, LK 비용 절반. gyro 예측은 피라미드를 1단으로 줄일 때 붕괴를 135 → 91(EuRoC), 33.5 → 12.5(UZH)로 줄인다
+  - [ ] VIO에 통합해 frontend 후보(2-point만 + gyro, 피라미드 3단 / 1단) vs FB의 ATE와 발산률 비교. 채택은 이 결과로
+  - [ ] 2-point만 쓸 때 남는 에피폴라선 방향 오매칭을 pose-only가 받는지 확인
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
   - [x] 회전 전용 예측 구현(`vio/frontend.h`, 왜곡 포함 unproject → R → project), 합성 검증(`reports/E4.md`). 실데이터 비교는 위 track_bench 전체 실행으로
 - [ ] 추적 손실과 실패 정책: 재검출, IMU-only 유지 시간 상한, 실패 판정(잔차, bias, IMU-only 구간 길이), 재초기화. 실패 횟수와 IMU-only 구간 길이 보고

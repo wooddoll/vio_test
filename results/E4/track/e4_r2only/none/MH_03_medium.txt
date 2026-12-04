@@ -1,0 +1,1 @@
+frames=2700 tracks_per_frame=199.8 track_len_mean=53.29 track_len_p50=22 track_len_p90=144 len_ge10=0.653 lost_per_frame=3.68 lk_fail=0.0117 fb_reject=0.0000 border=0.0067 new_per_frame=3.75 low_frames=1 epi_n=459322 epi_med_px=0.098 epi_gt1=0.0655 epi_gt2=0.0343 epi_gt5=0.0147 pred_ok=0.000 lk_points_per_frame=199.8 r2_reject=0.0000 r2_rot_frames=0.000
