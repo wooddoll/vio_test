@@ -5,7 +5,7 @@
 - 방법: OpenVINS mono(E0와 같은 빌드, IMU QoS 수정 포함)의 `histogram_method`를 `NONE` / `HISTOGRAM`(기본값, 전역 평활화) / `CLAHE`로 바꿔 블랙박스로 실행. 다른 파라미터는 E0와 같다.
 - 시퀀스: EuRoC MH_04(`--start-offset 14`, E0와 같은 이유), MH_05, V1_03, V2_03 + UZH-FPV indoor_forward 5/6/7/9/10. 조건마다 2회, 총 54회.
 - 실행 방법: `scripts/run_clahe_ablation.sh 2` → `tools/eval_e0.py`. 결과 파일: `results/X_clahe/ate_rpe.{csv,md}`, `ov_<method>_r<k>/<SEQ>/{traj.txt, params.txt}`
-- 평가: E0와 같음. ATE RMSE는 SE3 정렬, RPE는 1 m 구간. GT도 E0와 같다.
+- 평가: E0와 같음. ATE RMSE는 SE3 정렬, RPE는 1 m 구간(EuRoC만). GT도 E0와 같다.
 - 이 실험의 PC 시간 측정은 E2 실험과 겹쳐서 의미가 없다. OpenVINS는 실시간 재생이라 결과에는 영향이 없다(아래 IMU 간격 확인).
 
 ## 결과
@@ -34,7 +34,8 @@ RPE 1 m 이동 오차 [m]:
 | MH_05 | 0.065 | 0.076 | 0.076 |
 | V1_03 | 0.175 | 0.044 | 0.049 |
 | V2_03 | 0.064 | 0.061 | 0.060 |
-| if_5 / 6 / 7 / 9 / 10 | 0.037 / 0.043 / 0.063 / 0.069 / 0.036 | 0.035 / 0.039 / 0.047 / 0.048 / 0.033 | 0.042 / 0.036 / 0.044 / 0.038 / 0.035 |
+
+UZH-FPV(if_*)는 RPE를 싣지 않는다. GT 자세가 추정치라 믿을 수 없고, 1 m 구간 상대 자세의 이동 성분도 GT 자세 좌표계로 표현되기 때문이다. UZH는 ATE(위치만 정렬)로만 판단한다(2026-12-04 정정).
 
 - **반복성**: OpenVINS mono는 거의 결정적이다. 18개 조건 중 15개는 두 실행의 ATE가 소수점 셋째 자리까지 같다. 다른 세 개는 CLAHE indoor_forward_5(0.208 / 0.134), NONE indoor_forward_5(0.173 / 0.168), HISTOGRAM indoor_forward_7(0.366 / 0.382)이다. HISTOGRAM 결과는 E0 openvins_mono와 일치한다(V1_03 0.074, MH_05 0.418 등).
 - **발산·실패**: 54회 모두 끝까지 추정했고 발산은 없다(최대 ATE 0.54 m). 커버리지(GT 구간 중 추정이 있는 비율)는 세 방법이 시퀀스마다 같다(EuRoC 0.81~0.96은 정지 초기화 대기, UZH 0.997~1.0). 초기화 시점은 전처리의 영향을 받지 않았다.

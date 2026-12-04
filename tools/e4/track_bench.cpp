@@ -301,10 +301,11 @@ int main(int argc, char **argv)
                 r2_rot += rr.rotation_only;
             }
         }
-        // epipolar check of continued tracks against the GT relative pose
+        // epipolar check of continued tracks against the GT relative pose. EuRoC only: the UZH-FPV
+        // GT orientation is an estimate, not reliable (UZH is judged by ATE only), so epi_* stay empty
         Pose g0, g1;
         int fe = 0, fo2 = 0;
-        if (prev_t > 0 && gt_at(gt, prev_t, &g0) && gt_at(gt, t, &g1)) {
+        if (euroc && prev_t > 0 && gt_at(gt, prev_t, &g0) && gt_at(gt, t, &g1)) {
             const Eigen::Matrix3d Rw0 = g0.q.toRotationMatrix() * R_bc, Rw1 = g1.q.toRotationMatrix() * R_bc;
             const Eigen::Vector3d p0 = g0.p + g0.q * T_bc.topRightCorner<3, 1>(), p1 = g1.p + g1.q * T_bc.topRightCorner<3, 1>();
             const Eigen::Matrix3d R01 = Rw0.transpose() * Rw1;

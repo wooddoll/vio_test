@@ -5,7 +5,8 @@
 
 Expects <results>/<baseline>/<SEQ>/traj.txt (TUM) and ground truth at
 <data>/euroc/<SEQ>/gt_openvins.csv (EuRoC csv) or <data>/uzhfpv/<SEQ>/gt.txt (TUM).
-UZH-FPV: only ATE is meaningful (GT orientation unreliable), so rpe_1m_r is left empty.
+UZH-FPV: only ATE is meaningful (GT orientation is an estimate, unreliable), so rpe_1m_r and rpe_1m_t
+(relative poses are expressed in the GT orientation) are left empty.
 Writes <results>/ate_rpe.csv (one row per baseline x sequence) and
 <results>/ate_rpe.md (ATE RMSE table), and prints the table.
 
@@ -75,7 +76,7 @@ def evaluate(gt_path: Path, est_path: Path, rot_ok: bool) -> dict:
         "ate_se3": round(ape.get_statistic(metrics.StatisticsType.rmse), 4),
         "ate_sim3": round(ape_s.get_statistic(metrics.StatisticsType.rmse), 4),
         "sim3_scale": round(float(scale), 4),
-        "rpe_1m_t": round(rpe_vals["rpe_1m_t"], 4),
+        "rpe_1m_t": round(rpe_vals["rpe_1m_t"], 4) if rot_ok else "",
         "rpe_1m_r": round(rpe_vals["rpe_1m_r"], 3) if rot_ok else "",
     }
 
