@@ -31,6 +31,7 @@ struct KfFeat {
     float u, v;  // pixel
     float x, y;  // normalized
     bool has_desc = false;
+    int octave = 0;  // pyramid level (v2 detections; KLT features 0)
     std::array<uint8_t, 32> desc;
 };
 
@@ -51,6 +52,10 @@ struct MapPoint {
 struct MapOptions {
     bool enable = false;         // M6 pilot v1 rejected (reports/E8.md M6); E8_MAP=1 for experiments
     bool oriented = false;       // intensity-centroid orientation for the descriptors (else upright)
+    bool v2 = false;             // match against per-keyframe ORB pyramid detections (level from the distance ratio)
+    int v2_features = 1000;
+    float v2_scale = 1.5f;       // pyramid step (1.5: cheap stand-in for octave + 1.5x intra-octave levels)
+    int v2_levels = 4;
     double radius_m = 6.0;       // map keyframes within this distance of the camera are searched
     float search_px = 25.0f;     // projection search radius
     int max_hamming = 50;

@@ -172,3 +172,96 @@ m6_b: total: judged 708, wrong 235 (33.19%)
   pred dist 10-20 px (ham<50): n    688 ok  42.3%
   pred dist 20-41 px (ham<50): n    621 ok  16.1%
   pred < 3 px any ham: n 2321 ok 49.6%  | median ham of ok 108, of wrong 113
+
+## v2: ORB pyramid detections per keyframe (1000, scale 1.5, 4 levels), level from the distance ratio, oriented map descriptors
+### candidate study (radius 10 px x level scale)
+== V1_01_easy: 85284 candidates, GT-consistent 36.5%
+  ham   0- 20: n    476 ok  79.0%
+  ham  20- 30: n   1372 ok  80.5%
+  ham  30- 40: n   1935 ok  71.2%
+  ham  40- 50: n   2670 ok  62.6%
+  ham  50- 64: n   5843 ok  57.4%
+  ham  64-256: n  72988 ok  31.8%
+  ratio 0.0-0.6 (ham<50): n   2773 ok  74.7%
+  ratio 0.6-0.7 (ham<50): n    791 ok  71.7%
+  ratio 0.7-0.8 (ham<50): n    902 ok  69.6%
+  ratio 0.8-0.9 (ham<50): n    958 ok  64.7%
+  ratio 0.9-1.0 (ham<50): n   1029 ok  62.4%
+  pred dist 0-3 px (ham<50): n   1073 ok  80.2%
+  pred dist 3-6 px (ham<50): n   1997 ok  71.8%
+  pred dist 6-10 px (ham<50): n   2346 ok  72.3%
+  pred dist 10-20 px (ham<50): n    937 ok  54.7%
+  pred dist 20-41 px (ham<50): n    100 ok  24.0%
+  pred < 3 px any ham: n 6701 ok 58.2%  | median ham of ok 89, of wrong 105
+== MH_01_easy: 54310 candidates, GT-consistent 23.3%
+  ham   0- 20: n    181 ok  37.6%
+  ham  20- 30: n    376 ok  52.7%
+  ham  30- 40: n    679 ok  54.3%
+  ham  40- 50: n   1082 ok  46.5%
+  ham  50- 64: n   2647 ok  42.7%
+  ham  64-256: n  49345 ok  21.0%
+  ratio 0.0-0.6 (ham<50): n   1371 ok  50.1%
+  ratio 0.6-0.7 (ham<50): n    304 ok  49.3%
+  ratio 0.7-0.8 (ham<50): n    268 ok  51.1%
+  ratio 0.8-0.9 (ham<50): n    206 ok  45.1%
+  ratio 0.9-1.0 (ham<50): n    169 ok  42.0%
+  pred dist 0-3 px (ham<50): n    460 ok  66.7%
+  pred dist 3-6 px (ham<50): n    785 ok  51.0%
+  pred dist 6-10 px (ham<50): n    813 ok  42.9%
+  pred dist 10-20 px (ham<50): n    249 ok  32.1%
+  pred dist 20-41 px (ham<50): n     11 ok  18.2%
+  pred < 3 px any ham: n 3948 ok 41.9%  | median ham of ok 95, of wrong 107
+== V2_01_easy: 28053 candidates, GT-consistent 30.1%
+  ham   0- 20: n     60 ok  73.3%
+  ham  20- 30: n    395 ok  48.6%
+  ham  30- 40: n    766 ok  44.1%
+  ham  40- 50: n   1106 ok  42.0%
+  ham  50- 64: n   2035 ok  41.0%
+  ham  64-256: n  23691 ok  27.7%
+  ratio 0.0-0.6 (ham<50): n   1070 ok  48.3%
+  ratio 0.6-0.7 (ham<50): n    318 ok  45.3%
+  ratio 0.7-0.8 (ham<50): n    288 ok  45.8%
+  ratio 0.8-0.9 (ham<50): n    298 ok  41.9%
+  ratio 0.9-1.0 (ham<50): n    353 ok  34.0%
+  pred dist 0-3 px (ham<50): n    391 ok  49.9%
+  pred dist 3-6 px (ham<50): n    716 ok  47.3%
+  pred dist 6-10 px (ham<50): n    799 ok  49.1%
+  pred dist 10-20 px (ham<50): n    395 ok  27.6%
+  pred dist 20-41 px (ham<50): n     26 ok  11.5%
+  pred < 3 px any ham: n 2114 ok 46.3%  | median ham of ok 95, of wrong 104
+### BA coupling (E8_MAP=1 E8_MAP_V2=1 E8_MAPOPT=10,40,0.8,2,15,0.3) vs map off, same binary
+m6v2_a    MH_01_easy       0  resets,  accepted  0  links  0
+m6v2_off  MH_01_easy       0  resets,  accepted  0  links  0
+m6v2_off  MH_02_easy       0  resets,  accepted  0  links  0
+m6v2_a    MH_02_easy       0  resets,  accepted  5  links  81
+m6v2_a    MH_03_medium     0  resets,  accepted  0  links  0
+m6v2_off  MH_03_medium     0  resets,  accepted  0  links  0
+m6v2_a    MH_04_difficult  0  resets,  accepted  0  links  0
+m6v2_off  MH_04_difficult  0  resets,  accepted  0  links  0
+m6v2_off  MH_05_difficult  0  resets,  accepted  0  links  0
+m6v2_a    MH_05_difficult  0  resets,  accepted  3  links  53
+m6v2_a    V1_01_easy       0  resets,  accepted  0  links  0
+m6v2_off  V1_01_easy       0  resets,  accepted  0  links  0
+m6v2_a    V1_02_medium     0  resets,  accepted  0  links  0
+m6v2_off  V1_02_medium     0  resets,  accepted  0  links  0
+m6v2_off  V1_03_difficult  0  resets,  accepted  0  links  0
+m6v2_a    V1_03_difficult  0  resets,  accepted  1  links  15
+m6v2_a    V2_01_easy       0  resets,  accepted  0  links  0
+m6v2_off  V2_01_easy       0  resets,  accepted  0  links  0
+m6v2_off  V2_02_medium     0  resets,  accepted  0  links  0
+m6v2_a    V2_02_medium     0  resets,  accepted  5  links  82
+m6v2_off  V2_03_difficult  0  resets,  accepted  0  links  0
+m6v2_a    V2_03_difficult  0  resets,  accepted  1  links  15
+m6v2_a: total: judged 216, wrong 55 (25.46%)
+### rpe1_t50
+| geo. mean change | - | +5.9% | |
+### rpe5_t50
+| geo. mean change | - | +7.4% | |
+### rpe10_t50
+| geo. mean change | - | +6.0% | |
+### rpe5_r50
+| geo. mean change | - | +2.0% | |
+### rev_t50
+| geo. mean change | - | -1.0% | |
+### ate4
+| geo. mean change | - | -6.0% | |

@@ -70,12 +70,22 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
         float x, y;
         if (!project_norm(T, p.X, &x, &y)) continue;
         st->candidates++;
+        int lev = 0;  // v2: expected pyramid level from the distance ratio host / current
+        if (o.v2) {
+            const Pose &H = kf_[p.host].T_wc;
+            const double dh = std::sqrt((p.X[0] - H.p[0]) * (p.X[0] - H.p[0]) + (p.X[1] - H.p[1]) * (p.X[1] - H.p[1]) + (p.X[2] - H.p[2]) * (p.X[2] - H.p[2]));
+            const double dc = std::sqrt((p.X[0] - T.p[0]) * (p.X[0] - T.p[0]) + (p.X[1] - T.p[1]) * (p.X[1] - T.p[1]) + (p.X[2] - T.p[2]) * (p.X[2] - T.p[2]));
+            lev = (int)std::lround(std::log(std::max(dh / std::max(dc, 1e-3), 1e-3)) / std::log((double)o.v2_scale));
+            if (lev < -1 || lev > o.v2_levels) continue;  // far outside the pyramid
+        }
         int b1 = 1 << 20, b2 = 1 << 20, bf = -1;
         for (size_t j = 0; j < feat.size(); j++) {
             const KfFeat &f = feat[j];
             if (!f.has_desc || assoc.count(f.id)) continue;
+            if (o.v2 && std::abs(f.octave - lev) > 1) continue;
             const float dx = f.x - x, dy = f.y - y;
-            if (dx * dx + dy * dy > r2) continue;
+            const float sc = o.v2 ? std::pow(o.v2_scale, (float)f.octave) : 1.0f;
+            if (dx * dx + dy * dy > r2 * sc * sc) continue;
             const int d = vio_hamming256(p.desc.data(), f.desc.data());
             if (d < b1) b2 = b1, b1 = d, bf = (int)j;
             else if (d < b2) b2 = d;

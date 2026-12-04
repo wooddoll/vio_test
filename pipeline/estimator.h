@@ -185,6 +185,13 @@ private:
     Map map_;
     std::unordered_map<long, std::vector<KfFeat>> feat_;  // window keyframe index -> features with descriptors
     std::unordered_map<int, int> assoc_;                  // track id -> map point
+    struct MapObs {
+        int mp;
+        float x, y;
+    };
+    std::unordered_map<long, std::vector<KfFeat>> orbfeat_;  // v2: window keyframe -> ORB pyramid detections
+    std::unordered_map<long, std::vector<MapObs>> mobs_;     // v2: window keyframe -> matched map points
+    cv::Ptr<cv::ORB> orb2_;
     cv::Ptr<cv::ORB> orb_;
     const cv::Mat *img_ = nullptr;                        // image of the frame being processed
     std::vector<uint8_t> kf_fixed_;

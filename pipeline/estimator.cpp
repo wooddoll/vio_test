@@ -61,6 +61,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_VPIV")) o_.marg_vision_pivot = std::atof(e);  // experiments
     if (const char *e = std::getenv("E8_MAP")) o_.map.enable = std::atoi(e) != 0;
     if (const char *e = std::getenv("E8_MAP_ORIENT")) o_.map.oriented = std::atoi(e) != 0;
+    if (const char *e = std::getenv("E8_MAP_V2")) o_.map.v2 = std::atoi(e) != 0;
+    if (o_.map.v2) o_.map.oriented = true;
     if (const char *e = std::getenv("E8_MAPOPT"))  // experiments: search px, max Hamming, ratio, PnP threshold px
         std::sscanf(e, "%f,%d,%f,%f,%d,%f", &o_.map.search_px, &o_.map.max_hamming, &o_.map.ratio, &o_.map.pnp_thr_px,
                     &o_.map.pnp_min_inliers, &o_.map.min_inlier_ratio);
@@ -97,6 +99,8 @@ void Estimator::reset(const char *why, double t)
     map_.clear();  // a new world frame (relocalization into the old map: M6 later)
     assoc_.clear();
     feat_.clear();
+    orbfeat_.clear();
+    mobs_.clear();
     have_prior_ = false;
     g3::eye(Rg_);
     n_resets_++;
@@ -213,7 +217,7 @@ void Estimator::build_problem(bool with_map)
         float x, y;
     };
     std::unordered_map<int, std::vector<View>> views;
-    const bool use_map = with_map && o_.map.enable && !assoc_.empty();
+    const bool use_map = with_map && o_.map.enable && (!assoc_.empty() || !mobs_.empty());
     std::unordered_map<int, std::vector<View>> mviews;  // map point -> window observations
     for (int k = 0; k < N; k++)
         for (const auto &o : W[k].obs) {
@@ -225,6 +229,12 @@ void Estimator::build_problem(bool with_map)
                 }
             }
             if (L.count(o.id)) views[o.id].push_back({k, o.x, o.y});
+        }
+    if (use_map)
+        for (int k = 0; k < N; k++) {
+            auto it = mobs_.find(W[k].index);
+            if (it == mobs_.end()) continue;
+            for (const auto &m : it->second) mviews[m.mp].push_back({k, m.x, m.y});
         }
     struct Cand {
         int id, n;
@@ -412,12 +422,38 @@ void Estimator::make_feat(const FrameObs &fo)
             ev_.push_back(b);
         }
     }
-    // features of keyframes no longer in the window are not needed
-    for (auto it = feat_.begin(); it != feat_.end();) {
-        bool in = false;
-        for (const auto &k : km_.window()) in |= k.index == it->first;
-        it = in ? std::next(it) : feat_.erase(it);
+    if (o_.map.v2 && img_) {  // ORB pyramid detections of this keyframe (matched against the map)
+        if (orb2_.empty()) orb2_ = cv::ORB::create(o_.map.v2_features, o_.map.v2_scale, o_.map.v2_levels);
+        std::vector<cv::KeyPoint> dk;
+        cv::Mat dd;
+        orb2_->detectAndCompute(*img_, cv::noArray(), dk, dd);
+        const int n = (int)dk.size();
+        std::vector<float> uu(n), vv(n), bx(n), by(n), bz(n);
+        std::vector<unsigned char> okb(n);
+        for (int i = 0; i < n; i++) uu[i] = dk[i].pt.x, vv[i] = dk[i].pt.y;
+        if (n) vio_cam_unproject_n(&cam_, n, uu.data(), vv.data(), bx.data(), by.data(), bz.data(), okb.data());
+        std::vector<KfFeat> &O = orbfeat_[idx];
+        O.clear();
+        for (int i = 0; i < n && i < dd.rows; i++) {
+            if (!okb[i] || !(bz[i] > 0)) continue;
+            KfFeat f;
+            f.id = -(i + 1);
+            f.u = uu[i], f.v = vv[i], f.x = bx[i] / bz[i], f.y = by[i] / bz[i];
+            f.octave = dk[i].octave;
+            std::memcpy(f.desc.data(), dd.ptr<uint8_t>(i), 32);
+            f.has_desc = true;
+            O.push_back(f);
+        }
     }
+    // features of keyframes no longer in the window are not needed
+    auto in_window = [&](long ix) {
+        for (const auto &k : km_.window())
+            if (k.index == ix) return true;
+        return false;
+    };
+    for (auto it = feat_.begin(); it != feat_.end();) it = in_window(it->first) ? std::next(it) : feat_.erase(it);
+    for (auto it = orbfeat_.begin(); it != orbfeat_.end();) it = in_window(it->first) ? std::next(it) : orbfeat_.erase(it);
+    for (auto it = mobs_.begin(); it != mobs_.end();) it = in_window(it->first) ? std::next(it) : mobs_.erase(it);
 }
 
 void Estimator::map_step(EstFrameOut *out)
@@ -432,8 +468,8 @@ void Estimator::map_step(EstFrameOut *out)
             for (const auto &o : k.obs) live[o.id] = 1;
         for (auto it = assoc_.begin(); it != assoc_.end();) it = live.count(it->first) ? std::next(it) : assoc_.erase(it);
     }
-    auto ft = feat_.find(W.back().index);
-    if (ft == feat_.end() || map_.points().empty()) return;
+    auto ft = o_.map.v2 ? orbfeat_.find(W.back().index) : feat_.find(W.back().index);
+    if (ft == (o_.map.v2 ? orbfeat_.end() : feat_.end()) || map_.points().empty()) return;
     std::vector<std::pair<int, int>> links;
     AssocStats st;
     static const bool log_cand = std::getenv("E8_MAP_LOGCAND") != nullptr;
@@ -451,7 +487,12 @@ void Estimator::map_step(EstFrameOut *out)
     if (links.empty()) return;
     n_assoc_ok_++;
     for (const auto &l : links) {
-        assoc_[l.first] = l.second;
+        if (o_.map.v2) {  // an observation of the map point in this keyframe only
+            for (const auto &x : ft->second)
+                if (x.id == l.first) mobs_[W.back().index].push_back({l.second, x.x, x.y});
+        } else {
+            assoc_[l.first] = l.second;
+        }
         n_assoc_links_++;
         MapPoint &p = map_.points()[l.second];
         p.n_assoc++;
@@ -596,6 +637,12 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
         for (auto it = assoc_.begin(); it != assoc_.end();)
             if (std::binary_search(drop_mp.begin(), drop_mp.end(), it->second)) it = assoc_.erase(it), n_assoc_drop_++;
             else ++it;
+        for (auto &e : mobs_) {
+            auto &v = e.second;
+            const size_t n0 = v.size();
+            v.erase(std::remove_if(v.begin(), v.end(), [&](const MapObs &m) { return std::binary_search(drop_mp.begin(), drop_mp.end(), m.mp); }), v.end());
+            n_assoc_drop_ += (long)(n0 - v.size());
+        }
     }
     // re-preintegrate when the biases moved from the linearization point (VINS thresholds)
     bool repre = false;
