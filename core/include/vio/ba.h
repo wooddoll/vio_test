@@ -62,7 +62,7 @@ typedef struct BaPrior {
 } BaPrior;
 
 typedef struct BaProblem {
-    int num_kf;     /* <= VIO_MAX_KF */
+    int num_kf;     /* <= VIO_MAX_KF, or <= VIO_MAX_BA_KF with map keyframes (kf_fixed) */
     int num_points; /* <= VIO_MAX_LANDMARKS */
     int num_obs;    /* target observations */
     const uint8_t *point_host;  /* [num_points] host keyframe */
@@ -91,15 +91,25 @@ typedef struct BaProblem {
                                    information (~1e12 with datasheet noise) never enters float32 */
     const BaPrior *prior;       /* marginalization prior or NULL. Any keyframes; for the fixed
                                    keyframe the prior is conditioned on its pose */
+    /* Covisibility BA (map reuse): kf_fixed[k] = 1 marks a map keyframe, a keyframe that left
+     * the window and is kept in the map. Its pose is held fixed and it has no velocity / bias
+     * variables, so it must not appear in IMU factors or the prior and must not be
+     * options.fixed_kf. Map points are hosted in map keyframes and observed by window
+     * keyframes (their inverse depth is a variable as usual). At most VIO_MAX_KF keyframes are
+     * not fixed; num_kf <= VIO_MAX_BA_KF. With any map keyframe the gauge is held by the map:
+     * no keyframe of the window is fixed and the 4-DoF penalty is off (free_gauge treated as 1).
+     * NULL = none (the window-only problem, unchanged in cost and arena use).
+     * ba_marginalize does not accept map keyframes (marginalize the window-only problem). */
+    const uint8_t *kf_fixed;
 } BaProblem;
 
 typedef struct BaState {
-    float R[VIO_MAX_KF][9]; /* world->camera */
-    float t[VIO_MAX_KF][3];
+    float R[VIO_MAX_BA_KF][9]; /* world->camera */
+    float t[VIO_MAX_BA_KF][3];
     float *inv_depth;       /* [num_points], caller owned */
-    float v[VIO_MAX_KF][3];  /* visual-inertial mode: body velocity in world */
-    float ba[VIO_MAX_KF][3]; /* accelerometer bias */
-    float bg[VIO_MAX_KF][3]; /* gyroscope bias */
+    float v[VIO_MAX_BA_KF][3];  /* visual-inertial mode: body velocity in world */
+    float ba[VIO_MAX_BA_KF][3]; /* accelerometer bias */
+    float bg[VIO_MAX_BA_KF][3]; /* gyroscope bias */
 } BaState;
 
 typedef struct BaOptions {
@@ -223,7 +233,9 @@ typedef struct BaMargOptions {
                            directions (world translation, yaw about gravity) from the new prior
                            (H <- P H P, or R <- qr(R P)). They carry none in exact arithmetic;
                            float32 rounding leaves some, which then pins the window to the
-                           prior's old gauge */
+                           prior's old gauge. sqrt only: 2 = the three translations only (yaw
+                           information kept), 3 = as 1 with the prior rows projected at the
+                           prior's linearization point (FEJ velocities); E3 rotation-RPE study */
 } BaMargOptions;
 typedef struct BaMargReport {
     int status;          /* 0 ok, -1 input, -2 arena, -3 marginalized block not positive definite,

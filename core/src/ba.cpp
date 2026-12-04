@@ -33,9 +33,11 @@ struct Ctx {
     int nkf, np, nv, L;
     // Reduced-system layout (see layout()): pose (6, absent for the fixed keyframe),
     // velocity (3) and biases (6, per keyframe or shared) of each keyframe.
-    int pose_off[VIO_MAX_KF];  // -1 for the fixed keyframe
-    int v_off[VIO_MAX_KF];     // visual-inertial mode only
-    int b_off[VIO_MAX_KF];     // [ba, bg]; the same offset for all keyframes when shared
+    int pose_off[VIO_MAX_BA_KF];  // -1 for the fixed keyframe and map keyframes
+    int v_off[VIO_MAX_BA_KF];     // visual-inertial mode only (-1 for map keyframes)
+    int b_off[VIO_MAX_BA_KF];     // [ba, bg]; the same offset for all keyframes when shared
+    int pstride;                  // keyframe stride of the pair tables (VIO_MAX_KF, or VIO_MAX_BA_KF with map keyframes)
+    int nmap;                     // map keyframes (P->kf_fixed)
     bool vi;                   // visual-inertial mode
     bool shared;               // one bias pair for the window
     int *env_first;            // envelope LDL^T (VI, !vi_dense): first column of each row
@@ -79,9 +81,19 @@ inline bool problem_vi(const BaProblem *P)
 bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
 {
     if (!P || !s || !o || !s->inv_depth) return false;
-    if (P->num_kf < 2 || P->num_kf > VIO_MAX_KF) return false;
-    if (P->num_points < 0 || P->num_points > VIO_MAX_LANDMARKS || P->num_obs < 0) return false;
+    if (P->num_kf < 2 || P->num_kf > (P->kf_fixed ? VIO_MAX_BA_KF : VIO_MAX_KF)) return false;
     if (o->fixed_kf < 0 || o->fixed_kf >= P->num_kf) return false;
+    if (P->kf_fixed) {
+        int nfree = 0;
+        for (int k = 0; k < P->num_kf; k++) nfree += P->kf_fixed[k] ? 0 : 1;
+        if (nfree < 1 || nfree > VIO_MAX_KF || P->kf_fixed[o->fixed_kf]) return false;
+        for (int f = 0; f < P->num_imu; f++)
+            if (P->kf_fixed[P->imu[f].kf_i] || P->kf_fixed[P->imu[f].kf_j]) return false;
+        if (P->prior)
+            for (int i = 0; i < P->prior->num_kf; i++)
+                if (P->kf_fixed[P->prior->kf[i]]) return false;
+    }
+    if (P->num_points < 0 || P->num_points > VIO_MAX_LANDMARKS || P->num_obs < 0) return false;
     if (P->point_obs_begin[0] != 0 || P->point_obs_begin[P->num_points] != P->num_obs) return false;
     for (int p = 0; p < P->num_points; p++) {
         const int b = P->point_obs_begin[p], e = P->point_obs_begin[p + 1];
@@ -111,7 +123,7 @@ bool validate(const BaProblem *P, const BaState *s, const BaOptions *o)
 bool alloc(Ctx &c, VioArena *a)
 {
     const int nv = c.nv, np = c.np, L = c.L;
-    const int npair = VIO_MAX_KF * VIO_MAX_KF;
+    const int npair = c.pstride * c.pstride;
     c.pairR = arena_array<float>(a, npair * 9);
     c.pairT = arena_array<float>(a, npair * 3);
     c.S = arena_array<float>(a, nv * nv);
@@ -190,8 +202,8 @@ void build_pairs(Ctx &c, const float *R, const float *T)
         for (int t = 0; t < c.nkf; t++) {
             if (t == h) continue;
             const float *Rt = R + 9 * t;
-            float *Ro = c.pairR + 9 * (h * VIO_MAX_KF + t);
-            float *To = c.pairT + 3 * (h * VIO_MAX_KF + t);
+            float *Ro = c.pairR + 9 * (h * c.pstride + t);
+            float *To = c.pairT + 3 * (h * c.pstride + t);
             for (int i = 0; i < 3; i++) {
                 for (int j = 0; j < 3; j++) {
                     // (R_t R_h^T)_ij = sum_k Rt_ik Rh_jk
@@ -217,8 +229,8 @@ int gather(Ctx &c, int p, const float *T)
     const int h = P->point_host[p];
     for (int i = 0; i < n; i++) {
         const int t = P->obs_kf[b + i];
-        const float *Ro = c.pairR + 9 * (h * VIO_MAX_KF + t);
-        const float *To = c.pairT + 3 * (h * VIO_MAX_KF + t);
+        const float *Ro = c.pairR + 9 * (h * c.pstride + t);
+        const float *To = c.pairT + 3 * (h * c.pstride + t);
         for (int k = 0; k < 9; k++) c.Rth[k * L + i] = Ro[k];
         for (int k = 0; k < 3; k++) {
             c.tth[k * L + i] = To[k];
@@ -657,10 +669,10 @@ float backsub(Ctx &c, const BaState *s, float mu_f)
     if (c.vi)
         for (int k = 0; k < c.nkf; k++) {
             const int vo = c.v_off[k], bo = c.b_off[k];
-            for (int i = 0; i < 3; i++) {
-                c.candV[3 * k + i] = to_f(real(s->v[k][i]) + c.delta[vo + i]);
-                c.candBa[3 * k + i] = to_f(real(s->ba[k][i]) + c.delta[bo + i]);
-                c.candBg[3 * k + i] = to_f(real(s->bg[k][i]) + c.delta[bo + 3 + i]);
+            for (int i = 0; i < 3; i++) {  // map keyframes (offset -1) keep their values
+                c.candV[3 * k + i] = vo < 0 ? s->v[k][i] : to_f(real(s->v[k][i]) + c.delta[vo + i]);
+                c.candBa[3 * k + i] = bo < 0 ? s->ba[k][i] : to_f(real(s->ba[k][i]) + c.delta[bo + i]);
+                c.candBg[3 * k + i] = bo < 0 ? s->bg[k][i] : to_f(real(s->bg[k][i]) + c.delta[bo + 3 + i]);
             }
         }
     return to_f(real(0.5f) * model);
@@ -736,8 +748,13 @@ void layout(Ctx &c, int fixed_kf)
 {
     c.nv = 0;
     const bool dense = !c.vi || c.opt->vi_dense;
+    const uint8_t *mk = c.P->kf_fixed;
     for (int k = 0; k < c.nkf; k++) {
         c.v_off[k] = c.b_off[k] = -1;
+        if (mk && mk[k]) {  // map keyframe: no variables
+            c.pose_off[k] = -1;
+            continue;
+        }
         if (!dense) {
             c.v_off[k] = c.nv;
             c.nv += 3;
@@ -760,11 +777,13 @@ void layout(Ctx &c, int fixed_kf)
     }
     if (!dense)
         for (int k = 0; k < c.nkf; k++) {
+            if (mk && mk[k]) continue;
             c.pose_off[k] = (k == fixed_kf) ? -1 : c.nv;
             if (k != fixed_kf) c.nv += 6;
         }
     if (c.vi && c.shared) {
-        for (int k = 0; k < c.nkf; k++) c.b_off[k] = c.nv;
+        for (int k = 0; k < c.nkf; k++)
+            if (!(mk && mk[k])) c.b_off[k] = c.nv;
         c.nv += 6;
     }
 }
@@ -848,7 +867,12 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
     c.keep_w = opt->store_w || opt->reuse_linearization;
     c.shared = c.vi && P->imu_shared_bias;
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
-    const int fg = (opt->free_gauge == 2 && !c.vi) ? 0 : opt->free_gauge;
+    c.nmap = 0;
+    if (P->kf_fixed)
+        for (int k = 0; k < c.nkf; k++) c.nmap += P->kf_fixed[k] ? 1 : 0;
+    c.pstride = c.nmap ? VIO_MAX_BA_KF : VIO_MAX_KF;
+    // map keyframes hold the gauge: no fixed window keyframe, no 4-DoF penalty
+    const int fg = c.nmap ? 1 : ((opt->free_gauge == 2 && !c.vi) ? 0 : opt->free_gauge);
     c.gauge4 = fg == 2 ? opt->fixed_kf : -1;
     layout(c, fg ? -1 : opt->fixed_kf);
 
@@ -1043,6 +1067,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     c.vi = problem_vi(P);
     c.shared = c.vi && P->imu_shared_bias;
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
+    c.pstride = VIO_MAX_KF;  // window-only cost model (map keyframes are not counted)
     // free gauge (as in ba_solve): no fixed keyframe; 4-DoF adds a penalty on o->fixed_kf
     const int fg = (o->free_gauge == 2 && !c.vi) ? 0 : o->free_gauge;
     const int fk = fg ? -1 : o->fixed_kf;
@@ -1392,7 +1417,7 @@ namespace {
 // Square-root marginalization of kf_m (see BaMargOptions.sqrt). c.S / c.gs hold the vision
 // part (points hosted in kf_m eliminated) at the local state ls, cost_v its constant.
 int marg_sqrt(Ctx &c, BaState &ls, int kf_m, real cost_v, const BaState *s_in, BaPrior *out, VioArena *arena,
-              BaMargReport *rep, float vision_pivot, bool gauge_project)
+              BaMargReport *rep, float vision_pivot, int gauge_project)
 {
     const BaProblem *P = c.P;
     const int nv = c.nv, bs = c.vi ? (c.shared ? 9 : 15) : 6;
@@ -1502,44 +1527,63 @@ int marg_sqrt(Ctx &c, BaState &ls, int kf_m, real cost_v, const BaState *s_in, B
     //     dv_k = alpha g^ x v_k) from the stacked rows, A <- A (I - Q Q^T). If A n = 0 for the
     //     full-window direction n, the marginal has no information along its kept part: the
     //     prior comes out gauge-free with no extra factorization.
+    //     Modes: 1 all four directions at the current state; 2 the three translations only (yaw
+    //     information kept); 3 as 1, but the prior rows are projected with the directions at the
+    //     prior's linearization point (FEJ: its velocities v_lin), the other rows at the current
+    //     state. (2 and 3: E3 rotation-RPE study, reports/eval_rpe.md)
     if (gauge_project && c.vi) {
-        real Q[4 * (VIO_MAX_KF * 15 + 6)];
-        for (int i = 0; i < 4 * nv; i++) Q[i] = real(0.0f);
+        real Qbuf[2][4 * (VIO_MAX_KF * 15 + 6)];  // ~5 KB stack (was one basis)
         real gn = real(0.0f);
         for (int i = 0; i < 3; i++) gn += real(P->gravity[i]) * P->gravity[i];
         gn = vsqrt(gn);
         real g[3];
         for (int i = 0; i < 3; i++) g[i] = real(P->gravity[i]) / gn;
-        for (int k = 0; k < c.nkf; k++) {
-            const float *Rk = R + 9 * k, *vk = V + 3 * k;
-            const int po = c.pose_off[k], vo = c.v_off[k];
-            for (int a = 0; a < 3; a++)
-                for (int i = 0; i < 3; i++) Q[a * nv + perm[po + 3 + i]] = -real(Rk[3 * i + a]);
-            for (int i = 0; i < 3; i++)
-                Q[3 * nv + perm[po + i]] = -(real(Rk[3 * i]) * g[0] + real(Rk[3 * i + 1]) * g[1] + real(Rk[3 * i + 2]) * g[2]);
-            Q[3 * nv + perm[vo + 0]] = g[1] * vk[2] - g[2] * vk[1];
-            Q[3 * nv + perm[vo + 1]] = g[2] * vk[0] - g[0] * vk[2];
-            Q[3 * nv + perm[vo + 2]] = g[0] * vk[1] - g[1] * vk[0];
-        }
-        int m = 0;  // modified Gram-Schmidt
-        for (int j = 0; j < 4; j++) {
-            real *q = Q + j * nv;
-            for (int l = 0; l < m; l++) {
-                const real *ql = Q + l * nv;
-                real d = real(0.0f);
-                for (int i = 0; i < nv; i++) d += ql[i] * q[i];
-                for (int i = 0; i < nv; i++) q[i] -= d * ql[i];
+        const int ndir = gauge_project == 2 ? 3 : 4;
+        // builds the orthonormal gauge basis into Q (returns its size); lin: prior velocities
+        auto build = [&](real *Q, bool lin) -> int {
+            for (int i = 0; i < 4 * nv; i++) Q[i] = real(0.0f);
+            for (int k = 0; k < c.nkf; k++) {
+                const float *Rk = R + 9 * k, *vk = V + 3 * k;
+                if (lin && pr)
+                    for (int b = 0; b < pr->num_kf; b++)
+                        if (pr->kf[b] == k) vk = pr->v_lin[b];
+                const int po = c.pose_off[k], vo = c.v_off[k];
+                for (int a = 0; a < 3; a++)
+                    for (int i = 0; i < 3; i++) Q[a * nv + perm[po + 3 + i]] = -real(Rk[3 * i + a]);
+                if (ndir < 4) continue;
+                for (int i = 0; i < 3; i++)
+                    Q[3 * nv + perm[po + i]] = -(real(Rk[3 * i]) * g[0] + real(Rk[3 * i + 1]) * g[1] + real(Rk[3 * i + 2]) * g[2]);
+                Q[3 * nv + perm[vo + 0]] = g[1] * vk[2] - g[2] * vk[1];
+                Q[3 * nv + perm[vo + 1]] = g[2] * vk[0] - g[0] * vk[2];
+                Q[3 * nv + perm[vo + 2]] = g[0] * vk[1] - g[1] * vk[0];
             }
-            real nn = real(0.0f);
-            for (int i = 0; i < nv; i++) nn += q[i] * q[i];
-            if (!(nn > real(1e-12f))) continue;
-            const real inv = real(1.0f) / vsqrt(nn);
-            real *dst = Q + m * nv;
-            for (int i = 0; i < nv; i++) dst[i] = q[i] * inv;
-            m++;
-        }
+            int m = 0;  // modified Gram-Schmidt
+            for (int j = 0; j < ndir; j++) {
+                real *q = Q + j * nv;
+                for (int l = 0; l < m; l++) {
+                    const real *ql = Q + l * nv;
+                    real d = real(0.0f);
+                    for (int i = 0; i < nv; i++) d += ql[i] * q[i];
+                    for (int i = 0; i < nv; i++) q[i] -= d * ql[i];
+                }
+                real nn = real(0.0f);
+                for (int i = 0; i < nv; i++) nn += q[i] * q[i];
+                if (!(nn > real(1e-12f))) continue;
+                const real inv = real(1.0f) / vsqrt(nn);
+                real *dst = Q + m * nv;
+                for (int i = 0; i < nv; i++) dst[i] = q[i] * inv;
+                m++;
+            }
+            return m;
+        };
+        const int mc = build(Qbuf[0], false);
+        const bool fej = gauge_project == 3 && pr;
+        const int ml = fej ? build(Qbuf[1], true) : mc;
         for (int p = 0; p < row; p++) {
             float *a = A + p * C;
+            const bool prior_row = fej && p < np;
+            const real *Q = prior_row ? Qbuf[1] : Qbuf[0];
+            const int m = prior_row ? ml : mc;
             for (int j = 0; j < m; j++) {
                 const real *q = Q + j * nv;
                 real d = real(0.0f);
@@ -1612,7 +1656,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
     o.reuse_linearization = 0;
     o.store_w = 0;
     o.vi_dense = 1;     // per keyframe [pose, v, b] = prior layout
-    if (!validate(P, s_in, &o)) return rep->status = -1;
+    if (!validate(P, s_in, &o) || P->kf_fixed) return rep->status = -1;  // window-only problem
     if (mo->sqrt && P->prior && P->prior->num_kf > 0 && !P->prior->has_sqrt) return rep->status = -1;
     const size_t mark = vio_arena_mark(arena);
     const size_t peak_before = arena->peak;
@@ -1631,6 +1675,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
     c.vw = (P->vision_weight > 0.0f) ? P->vision_weight : 1.0f;
     c.L = pad_lanes(VIO_MAX_OBS_PER_POINT);
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
+    c.pstride = VIO_MAX_KF;
     layout(c, -1);
     const int nv = c.nv;
     const int bs = c.vi ? (c.shared ? 9 : 15) : 6;
@@ -1676,7 +1721,7 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
             cost -= real(bp) * bp * inv;
         }
         if (mo->sqrt) {
-            status = marg_sqrt(c, ls, kf_m, cost, s_in, out, arena, rep, mo->vision_pivot, mo->gauge_project != 0);
+            status = marg_sqrt(c, ls, kf_m, cost, s_in, out, arena, rep, mo->vision_pivot, mo->gauge_project);
         } else {  // information form
         if (c.vi) imu_accumulate(c, c.S, R, T, &ls.v[0][0], &ls.ba[0][0], &ls.bg[0][0], kf_m, &cost);
         if (c.prior) {

@@ -1,3 +1,4 @@
+#include <algorithm>
 // Unit tests for the core kernels and ba_solve (dev_plan 4: each kernel against a reference).
 // No test framework: each check prints and counts failures.
 #include <cmath>
@@ -442,6 +443,65 @@ static void test_reuse()
     CHECK(std::fabs(cost[1] - cost[0]) <= 1e-3f * cost[0] + 1e-12f, "reuse changed the solution cost (%g vs %g)", cost[1], cost[0]);
 }
 
+
+// Covisibility BA: map keyframes (kf_fixed) hold the gauge and the scale; the window's poses,
+// all free, come back to the truth; map poses stay; window-only limits still apply.
+static void test_map_kf()
+{
+    const int nkf = 15, nmap = 4;  // keyframes 0..3 left the window (map), 4..14 are the window
+    Synth s = make_synth(nkf, 200, 11, 0.0);
+    BaProblem P = problem_of(s);
+    std::vector<uint8_t> fixed(nkf, 0);
+    for (int k = 0; k < nmap; k++) fixed[k] = 1;
+    std::vector<unsigned char> mem(1 << 21);
+    std::mt19937 r2(12);
+    std::normal_distribution<double> N(0, 1);
+    BaState st = s.truth;
+    std::vector<float> rho(s.rho_true);
+    st.inv_depth = rho.data();
+    for (int k = nmap; k < nkf; k++) {
+        float w[3] = {(float)(0.01 * N(r2)), (float)(0.01 * N(r2)), (float)(0.01 * N(r2))};
+        vio::kern::rotate_left(w, st.R[k]);
+        for (int i = 0; i < 3; i++) st.t[k][i] += (float)(0.03 * N(r2));
+    }
+    for (auto &x : rho) x *= (float)(1 + 0.1 * N(r2));
+    VioArena arena;
+    vio_arena_init(&arena, mem.data(), mem.size());
+    BaOptions opt;
+    ba_default_options(&opt);
+    opt.function_tolerance = 1e-9f;
+    opt.fixed_kf = nmap;  // local origin; a map keyframe may not be it
+    BaReport rep;
+    CHECK(ba_solve(&P, &st, &arena, &opt, &rep) == BA_ERR_INPUT, "15 keyframes without map keyframes not rejected");
+    P.kf_fixed = fixed.data();
+    opt.fixed_kf = 0;
+    CHECK(ba_solve(&P, &st, &arena, &opt, &rep) == BA_ERR_INPUT, "map keyframe as fixed_kf not rejected");
+    opt.fixed_kf = nmap;
+    for (int fg = 0; fg <= 1; fg++) {  // the gauge comes from the map either way
+        BaState x = st;
+        std::vector<float> rx(rho);
+        x.inv_depth = rx.data();
+        opt.free_gauge = fg;
+        const int status = ba_solve(&P, &x, &arena, &opt, &rep);
+        double et = 0, er = 0, em = 0;
+        for (int k = 0; k < nkf; k++)
+            for (int i = 0; i < 9; i++) {
+                const double d = std::fabs(x.R[k][i] - s.truth.R[k][i]);
+                if (k < nmap) em = std::max(em, d); else er = std::max(er, d);
+                if (i < 3) {
+                    const double dt = std::fabs(x.t[k][i] - s.truth.t[k][i]);
+                    if (k < nmap) em = std::max(em, dt); else et = std::max(et, dt);
+                }
+            }
+        std::printf("ba map keyframes (free_gauge %d): status %d, iters %d (ok %d), sse %.3e -> %.3e, window err R %.1e t %.1e, map %.1e, arena %zu B\n",
+                    fg, status, rep.iterations, rep.successful, rep.initial_sse, rep.final_sse, er, et, em, rep.arena_used_peak);
+        CHECK(status >= 0 && rep.final_sse < 1e-9f, "map-keyframe solve did not converge (status %d, sse %g)", status, rep.final_sse);
+        CHECK(er < 1e-4 && et < 1e-4, "window not back at the truth (R %g, t %g)", er, et);
+        CHECK(em < 1e-5, "map keyframe moved (%g)", em);
+        CHECK(arena.used == 0, "arena not released");
+    }
+}
+
 int main()
 {
     test_jacobians();
@@ -450,6 +510,7 @@ int main()
     test_huber();
     test_budget();
     test_reuse();
+    test_map_kf();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
