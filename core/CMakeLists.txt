@@ -1,5 +1,5 @@
 # core library: no Eigen/Ceres/OpenCV, no exceptions/RTTI (dev_plan 1.2)
-set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp src/imu.cpp src/camera.cpp src/frontend.cpp src/sparse_align.cpp src/pose_only.cpp src/triangulate.cpp)
+set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp src/imu.cpp src/camera.cpp src/frontend.cpp src/sparse_align.cpp src/pose_only.cpp src/triangulate.cpp src/ransac2pt.cpp)
 set(VIO_CORE_FLAGS -fno-exceptions -fno-rtti -Wall -Wextra)
 
 add_library(vio_core STATIC ${VIO_CORE_SRC})
@@ -51,3 +51,11 @@ add_test(NAME test_triangulate COMMAND test_triangulate)
 add_executable(test_triangulate_opcount tests/test_triangulate.cpp)
 target_link_libraries(test_triangulate_opcount vio_core_opcount)
 add_test(NAME test_triangulate_opcount COMMAND test_triangulate_opcount)
+
+add_executable(test_ransac2pt tests/test_ransac2pt.cpp)
+target_link_libraries(test_ransac2pt vio_core)
+add_test(NAME test_ransac2pt COMMAND test_ransac2pt)
+
+add_executable(test_ransac2pt_opcount tests/test_ransac2pt.cpp)
+target_link_libraries(test_ransac2pt_opcount vio_core_opcount)
+add_test(NAME test_ransac2pt_opcount COMMAND test_ransac2pt_opcount)
