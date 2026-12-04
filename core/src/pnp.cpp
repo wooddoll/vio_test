@@ -410,6 +410,105 @@ int score(const Data &d, const real *R, const real *t, float thr2, float *cost, 
     return sup;
 }
 
+// Rotation R_t (camera <- gravity-aligned frame) with R_t e_z = up (unit world up in the camera
+// frame); its yaw is arbitrary, the solver's yaw absorbs it.
+void tilt_basis(const real *up_in, real *Rt)
+{
+    real up[3] = {up_in[0], up_in[1], up_in[2]};
+    scale3(up, real(1.0f) / vsqrt(dot3(up, up)));
+    const float au[3] = {fa(up[0]), fa(up[1]), fa(up[2])};
+    const int ax = au[0] <= au[1] && au[0] <= au[2] ? 0 : (au[1] <= au[2] ? 1 : 2);
+    real e[3] = {real(0.0f), real(0.0f), real(0.0f)};
+    e[ax] = real(1.0f);
+    real c0[3], c1[3];
+    cross3(up, e, c1);
+    scale3(c1, real(1.0f) / vsqrt(dot3(c1, c1)));
+    cross3(c1, up, c0);
+    for (int i = 0; i < 3; i++) Rt[3 * i] = c0[i], Rt[3 * i + 1] = c1[i], Rt[3 * i + 2] = up[i];
+}
+
+// Gravity-aligned 2-point absolute pose (4-DoF: yaw + position). g: bearings rotated into the
+// gravity-aligned camera frame (g = R_tᵀ f), x: world points (z up). Unknowns c = cos(yaw),
+// s = sin(yaw), t' with  g_i ~ Rz(yaw) x_i + t'.  Each match gives two linear equations
+// u.(Rz x + t') = 0 for u spanning the plane orthogonal to g_i (well conditioned for any bearing,
+// fisheye included): [a b u] [c s t'] = -u_z z. The 4x3 block of t' has a left null vector n
+// (signed 3x3 minors); n eliminates t' and leaves one line a c + b s = d, cut with c^2 + s^2 = 1:
+// up to 2 solutions, then t' from the least-squares normal equations. Written from the geometry
+// (the known-vertical P2P of Kukelova et al. 2010 / Sweeney et al. 2014 solves the same problem).
+int up2pt_real(const real g[2][3], const real x[2][3], real cs[2][2], real tp[2][3])
+{
+    real A[4][5], dd[4];
+    for (int i = 0; i < 2; i++) {
+        const real *v = g[i];
+        const float av[3] = {fa(v[0]), fa(v[1]), fa(v[2])};
+        const int ax = av[0] <= av[1] && av[0] <= av[2] ? 0 : (av[1] <= av[2] ? 1 : 2);
+        real e[3] = {real(0.0f), real(0.0f), real(0.0f)};
+        e[ax] = real(1.0f);
+        real u[2][3];
+        cross3(v, e, u[0]);
+        scale3(u[0], real(1.0f) / vsqrt(dot3(u[0], u[0])));
+        cross3(v, u[0], u[1]);
+        scale3(u[1], real(1.0f) / vsqrt(dot3(u[1], u[1])));
+        for (int k = 0; k < 2; k++) {
+            real *row = A[2 * i + k];
+            const real *w = u[k];
+            row[0] = w[0] * x[i][0] + w[1] * x[i][1];
+            row[1] = w[1] * x[i][0] - w[0] * x[i][1];
+            row[2] = w[0], row[3] = w[1], row[4] = w[2];
+            dd[2 * i + k] = -(w[2] * x[i][2]);
+        }
+    }
+    // left null vector of the t' block: n_i = (-1)^i det(rows != i)
+    real nv[4];
+    for (int i = 0; i < 4; i++) {
+        real M[9];
+        int r = 0;
+        for (int j = 0; j < 4; j++) {
+            if (j == i) continue;
+            M[3 * r] = A[j][2], M[3 * r + 1] = A[j][3], M[3 * r + 2] = A[j][4];
+            r++;
+        }
+        const real dm = det3(M);
+        nv[i] = (i & 1) ? -dm : dm;
+    }
+    const real al = nv[0] * A[0][0] + nv[1] * A[1][0] + nv[2] * A[2][0] + nv[3] * A[3][0];
+    const real be = nv[0] * A[0][1] + nv[1] * A[1][1] + nv[2] * A[2][1] + nv[3] * A[3][1];
+    const real ga = nv[0] * dd[0] + nv[1] * dd[1] + nv[2] * dd[2] + nv[3] * dd[3];
+    const real r2 = al * al + be * be;
+    if (!(to_f(r2) > 1e-20f)) return 0;
+    real disc = r2 - ga * ga;
+    if (to_f(disc) < -1e-3f * to_f(r2)) return 0;  // the line misses the unit circle (beyond noise)
+    if (to_f(disc) < 0.0f) disc = real(0.0f);
+    const real sq = vsqrt(disc), ir2 = real(1.0f) / r2;
+    // normal equations of the t' block (shared by both solutions)
+    real N[9];
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++)
+            N[3 * a + b] = A[0][2 + a] * A[0][2 + b] + A[1][2 + a] * A[1][2 + b] + A[2][2 + a] * A[2][2 + b] +
+                           A[3][2 + a] * A[3][2 + b];
+    const real dN = det3(N);
+    if (!(fa(dN) > 1e-12f)) return 0;
+    const real idN = real(1.0f) / dN;
+    int ns = 0;
+    for (int k = 0; k < 2; k++) {
+        if (k == 1 && !(to_f(sq) > 0.0f)) break;  // double root
+        const real sg = real(k == 0 ? 1.0f : -1.0f);
+        const real c = (al * ga - sg * be * sq) * ir2, s = (be * ga + sg * al * sq) * ir2;
+        real rhs[3] = {real(0.0f), real(0.0f), real(0.0f)};
+        for (int j = 0; j < 4; j++) {
+            const real res = dd[j] - A[j][0] * c - A[j][1] * s;
+            for (int a = 0; a < 3; a++) rhs[a] = rhs[a] + A[j][2 + a] * res;
+        }
+        const real M0[9] = {rhs[0], N[1], N[2], rhs[1], N[4], N[5], rhs[2], N[7], N[8]};
+        const real M1[9] = {N[0], rhs[0], N[2], N[3], rhs[1], N[5], N[6], rhs[2], N[8]};
+        const real M2[9] = {N[0], N[1], rhs[0], N[3], N[4], rhs[1], N[6], N[7], rhs[2]};
+        cs[ns][0] = c, cs[ns][1] = s;
+        tp[ns][0] = det3(M0) * idN, tp[ns][1] = det3(M1) * idN, tp[ns][2] = det3(M2) * idN;
+        ns++;
+    }
+    return ns;
+}
+
 const int kList = 8;
 
 }  // namespace
@@ -444,12 +543,39 @@ extern "C" void vio_pnp_default_options(PnpOptions *o, float focal)
     o->rival_dist = 0.5f;
     o->max_sigma_rot = 1.0f;
     o->max_sigma_pos = 0.10f;
+    o->max_tilt_deg = 2.0f;
+    o->tilt_sigma_deg = 0.5f;
 }
 
-extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const float *fz, const float *X, const float *Y,
-                              const float *Z, const VioCamera *cam, const float *u, const float *v, float R_wc[9],
-                              float p_wc[3], unsigned char *inlier, VioArena *arena, const PnpOptions *opt,
-                              PnpReport *rep)
+extern "C" int vio_p2p_up(const float up_c[3], const float y[6], const float x[6], float R[2][9], float t[2][3])
+{
+    PhaseScope ps(VIO_PHASE_RELOC_PNP);
+    const real up[3] = {real(up_c[0]), real(up_c[1]), real(up_c[2])};
+    real Rt[9], g[2][3], xx[2][3], cs[2][2], tp[2][3];
+    tilt_basis(up, Rt);
+    for (int k = 0; k < 2; k++) {
+        const real f[3] = {real(y[3 * k]), real(y[3 * k + 1]), real(y[3 * k + 2])};
+        for (int j = 0; j < 3; j++) g[k][j] = Rt[j] * f[0] + Rt[3 + j] * f[1] + Rt[6 + j] * f[2];
+        for (int j = 0; j < 3; j++) xx[k][j] = real(x[3 * k + j]);
+    }
+    const int ns = up2pt_real(g, xx, cs, tp);
+    for (int k = 0; k < ns; k++) {
+        const real c = cs[k][0], s = cs[k][1];
+        const real Rz[9] = {c, -s, real(0.0f), s, c, real(0.0f), real(0.0f), real(0.0f), real(1.0f)};
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++)
+                R[k][3 * i + j] = to_f(Rt[3 * i] * Rz[j] + Rt[3 * i + 1] * Rz[3 + j] + Rt[3 * i + 2] * Rz[6 + j]);
+            t[k][i] = to_f(Rt[3 * i] * tp[k][0] + Rt[3 * i + 1] * tp[k][1] + Rt[3 * i + 2] * tp[k][2]);
+        }
+    }
+    return ns;
+}
+
+namespace {
+
+int pnp_impl(int n, const float *fx, const float *fy, const float *fz, const float *X, const float *Y, const float *Z,
+             const VioCamera *cam, const float *u, const float *v, const float *up_c, float R_wc[9], float p_wc[3],
+             unsigned char *inlier, VioArena *arena, const PnpOptions *opt, PnpReport *rep)
 {
     PhaseScope ps(VIO_PHASE_RELOC_PNP);
     PnpReport r;
@@ -465,9 +591,21 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
         return st;
     };
     if (n < 0 || !fx || !fy || !fz || !X || !Y || !Z || !R_wc || !p_wc || !(o.thr > 0.0f)) return done(-1);
-    if (n < 4) return done(-3);
+    // sample size: P3P + 1 check, or gravity-aligned 2 points + 1 check
+    const int K = up_c ? 3 : 4;
+    if (n < K) return done(-3);
+    real Rt[9];
+    if (up_c) {
+        const real up[3] = {real(up_c[0]), real(up_c[1]), real(up_c[2])};
+        if (!(to_f(dot3(up, up)) > 0.5f)) return done(-1);
+        tilt_basis(up, Rt);
+    }
     const Data d = {n, fx, fy, fz, X, Y, Z};
     const float thr2 = o.thr * o.thr;
+    // hypotheses of the gravity-aligned solver carry the IMU tilt error: they are scored with the
+    // threshold widened by it (2 sigma), the final inliers after the 6-DoF refine with thr
+    const float tilt_rad = 2.0f * o.tilt_sigma_deg * 3.14159265f / 180.0f;
+    const float thr2h = up_c ? thr2 + tilt_rad * tilt_rad : thr2;
     const float sep = 1.0f - 0.5f * (5.0f * o.thr) * (5.0f * o.thr);  // min bearing separation in a sample (cos)
     const float cos_rot = cosf(o.rival_rot_deg * 3.14159265f / 180.0f), dist2 = o.rival_dist * o.rival_dist;
     unsigned seed = o.seed ? o.seed : 1u;
@@ -499,9 +637,10 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
             if (list[k].cost < list[best].cost) best = k;
         return best == slot;
     };
-    // samples needed to draw 4 inliers at inlier rate w with the configured confidence
+    // samples needed to draw K inliers at inlier rate w with the configured confidence
     auto needed = [&](double w) -> long {
-        const double w4 = w * w * w * w;
+        double w4 = w * w * w;
+        if (K == 4) w4 *= w;
         if (w4 >= 1.0) return 0;
         if (w4 < 1e-9) return o.max_iter;
         return (long)ceil(log(1.0 - o.confidence) / log(1.0 - w4));
@@ -514,12 +653,12 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
             const int i = (int)(xorshift(seed) % (unsigned)n);
             if (!ref) return i;
             const real e = err2(d, i, ref->R, ref->t);
-            if (!(to_f(e) >= 0.0f && to_f(e) < thr2)) return i;
+            if (!(to_f(e) >= 0.0f && to_f(e) < thr2h)) return i;
         }
     };
     auto sample = [&]() {
         int id[4];
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < K; k++) {
             for (;;) {
                 id[k] = draw();
                 bool dup = false;
@@ -528,22 +667,41 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
             }
         }
         bool improved = false;
+        const int m = K - 1;  // matches the minimal solver uses; id[m] checks
         real yy[3][3], xx[3][3];
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < m; k++) {
             yy[k][0] = real(fx[id[k]]), yy[k][1] = real(fy[id[k]]), yy[k][2] = real(fz[id[k]]);
             xx[k][0] = real(X[id[k]]), xx[k][1] = real(Y[id[k]]), xx[k][2] = real(Z[id[k]]);
         }
-        if (to_f(dot3(yy[0], yy[1])) > sep || to_f(dot3(yy[0], yy[2])) > sep || to_f(dot3(yy[1], yy[2])) > sep)
-            return false;  // bearings too close: ill-conditioned sample
+        for (int a = 0; a < m; a++)
+            for (int b = a + 1; b < m; b++)
+                if (to_f(dot3(yy[a], yy[b])) > sep) return false;  // bearings too close: ill-conditioned sample
         real Rs[4][9], ts[4][3];
-        const int ns = p3p_real(yy, xx, Rs, ts);
+        int ns;
+        if (up_c) {
+            real g[2][3], cs[2][2], tp[2][3];
+            for (int k = 0; k < 2; k++)
+                for (int j = 0; j < 3; j++) g[k][j] = Rt[j] * yy[k][0] + Rt[3 + j] * yy[k][1] + Rt[6 + j] * yy[k][2];
+            ns = up2pt_real(g, xx, cs, tp);
+            for (int k = 0; k < ns; k++) {  // R = R_t Rz(yaw), t = R_t t'
+                const real c = cs[k][0], sn = cs[k][1];
+                for (int i = 0; i < 3; i++) {
+                    Rs[k][3 * i] = Rt[3 * i] * c + Rt[3 * i + 1] * sn;
+                    Rs[k][3 * i + 1] = Rt[3 * i + 1] * c - Rt[3 * i] * sn;
+                    Rs[k][3 * i + 2] = Rt[3 * i + 2];
+                    ts[k][i] = Rt[3 * i] * tp[k][0] + Rt[3 * i + 1] * tp[k][1] + Rt[3 * i + 2] * tp[k][2];
+                }
+            }
+        } else {
+            ns = p3p_real(yy, xx, Rs, ts);
+        }
         for (int s = 0; s < ns; s++) {
-            const real e4 = err2(d, id[3], Rs[s], ts[s]);
-            if (!(to_f(e4) >= 0.0f && to_f(e4) < 4.0f * thr2)) continue;  // the 4th match disagrees
+            const real e4 = err2(d, id[m], Rs[s], ts[s]);
+            if (!(to_f(e4) >= 0.0f && to_f(e4) < 4.0f * thr2h)) continue;  // the check match disagrees
             Hyp h;
             memcpy(h.R, Rs[s], sizeof(h.R));
             memcpy(h.t, ts[s], sizeof(h.t));
-            h.support = score(d, h.R, h.t, thr2, &h.cost, nullptr);
+            h.support = score(d, h.R, h.t, thr2h, &h.cost, nullptr);
             centre_of(h);
             r.hypotheses++;
             improved |= consider(h);
@@ -561,7 +719,7 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
         const Hyp hb0 = list[best];
         const int nout = n - hb0.support;
         const double target = (double)hb0.support / (o.rival_ratio > 1.0f ? o.rival_ratio : 1.0f);
-        if (nout >= 4 && target <= nout) {
+        if (nout >= K && target <= nout) {
             ref = &hb0;
             long nr = needed(target / nout);
             if (nr > o.rival_iter) nr = o.rival_iter;
@@ -588,7 +746,7 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
     bool refined = false, refine_failed = false;
     if (o.refine && cam && u && v && arena && mk) {
         float cst;
-        score(d, Rcw, tcw, thr2, &cst, mk);
+        score(d, Rcw, tcw, thr2h, &cst, mk);
         float *buf = (float *)vio_arena_alloc(arena, sizeof(float) * 5 * (size_t)hb.support + 64, 64);
         unsigned char *pin = (unsigned char *)vio_arena_alloc(arena, (size_t)hb.support + 16, 16);
         if (!buf || !pin) {
@@ -625,7 +783,7 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
         }
     } else if (mk) {
         float cst;
-        score(d, Rcw, tcw, thr2, &cst, mk);
+        ninl = score(d, Rcw, tcw, thr2, &cst, mk);
     }
     r.inliers = ninl;
     for (int i = 0; i < 3; i++)
@@ -642,7 +800,39 @@ extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const flo
         r.reject_reason = 4;
     else if (refined && (r.sigma_rot_deg > o.max_sigma_rot || r.sigma_pos > o.max_sigma_pos))
         r.reject_reason = 5;
+    if (up_c) {  // gravity consistency: the camera's up from the final pose (R_cw e_z) vs the IMU's
+        real up[3] = {real(up_c[0]), real(up_c[1]), real(up_c[2])};
+        scale3(up, real(1.0f) / vsqrt(dot3(up, up)));
+        const real cz = Rcw[2] * up[0] + Rcw[5] * up[1] + Rcw[8] * up[2];
+        r.tilt_err_deg = acosf(fminf(1.0f, fmaxf(-1.0f, to_f(cz)))) * 57.2957795f;
+        if (r.reject_reason == 0 && r.tilt_err_deg > o.max_tilt_deg) r.reject_reason = 6;
+    }
     r.accepted = r.reject_reason == 0;
     if (arena) vio_arena_release(arena, mark0);
     return done(0);
+}
+
+}  // namespace
+
+extern "C" int vio_pnp_ransac(int n, const float *fx, const float *fy, const float *fz, const float *X, const float *Y,
+                              const float *Z, const VioCamera *cam, const float *u, const float *v, float R_wc[9],
+                              float p_wc[3], unsigned char *inlier, VioArena *arena, const PnpOptions *opt,
+                              PnpReport *rep)
+{
+    return pnp_impl(n, fx, fy, fz, X, Y, Z, cam, u, v, nullptr, R_wc, p_wc, inlier, arena, opt, rep);
+}
+
+extern "C" int vio_pnp_ransac_up(int n, const float *fx, const float *fy, const float *fz, const float *X,
+                                 const float *Y, const float *Z, const float up_c[3], const VioCamera *cam,
+                                 const float *u, const float *v, float R_wc[9], float p_wc[3], unsigned char *inlier,
+                                 VioArena *arena, const PnpOptions *opt, PnpReport *rep)
+{
+    if (!up_c) {
+        if (rep) {
+            memset(rep, 0, sizeof(*rep));
+            rep->status = -1;
+        }
+        return -1;
+    }
+    return pnp_impl(n, fx, fy, fz, X, Y, Z, cam, u, v, up_c, R_wc, p_wc, inlier, arena, opt, rep);
 }

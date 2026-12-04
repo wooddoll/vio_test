@@ -225,7 +225,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
     - 최적 모델의 외곽점에서 **경쟁 가설**을 따로 탐색한다. 반복 구조나 비슷하게 생긴 다른 장소를 거르는 용도다.
     - pose-only GN으로 다듬은 뒤 수락 판정을 한다: 인라이어 수와 비율, 경쟁 가설 비율, 공분산.
     - 합성 결과: 잘못된 지도와 반복 구조에서 오수락 0.
-    - **중력 고정 2점 절대 자세(4-DoF)**를 다음에 추가한다. IMU roll/pitch를 쓰면 샘플이 2점이라 외곽점이 많아도 강하다.
+    - **중력 고정 2점 절대 자세(4-DoF)**: IMU roll/pitch를 쓰면 샘플이 2점이다. 외곽점 80%에서 P3P보다 성공률이 높고(45 vs 31/50), RANSAC 연산은 1/8이다. 다듬은 자세가 IMU 중력과 맞는지도 검사한다. IMU 자세가 있으면 기본으로 쓴다.
   - **좌표계 정렬 및 `odom`/`map` 분리:** IMU로 중력 방향을 알기 때문에, VIO 좌표계와 지도 좌표계 사이는 4-DoF(yaw + 위치)로 정렬한다. 실시간 VIO는 점프 없는 연속 `odom` pose만 출력하고, 루프 클로저·재위치 추정 보정은 별도 4-DoF `map → odom` 변환(pose graph)으로 분리한다.
   - **지도 저장/불러오기:** 직렬화 형식을 정의해 다음 세션에서 재사용한다(multi-session).
   - **core 범위:** 해밍 매칭, PnP, pose graph는 core 규칙(float32, arena, 계측)을 따른다. descriptor 추출은 E4처럼 OpenCV를 써도 되고, 비용은 해석적 모델로 추정한다.

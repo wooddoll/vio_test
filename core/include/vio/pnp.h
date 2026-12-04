@@ -54,13 +54,16 @@ typedef struct PnpOptions {
     float rival_dist;    /* ... or the camera centre by more (0.5, world units) */
     float max_sigma_rot; /* acceptance: rotation sigma, deg (1.0), needs refine */
     float max_sigma_pos; /* acceptance: position sigma, world units (0.10), needs refine */
+    float max_tilt_deg;  /* acceptance (vio_pnp_ransac_up): final pose's up vs the IMU's (2.0 deg) */
+    float tilt_sigma_deg; /* vio_pnp_ransac_up: IMU attitude error, 1 sigma (0.5 deg); hypotheses are
+                            scored with thr widened by 2 sigma, final inliers with thr */
 } PnpOptions;
 void vio_pnp_default_options(PnpOptions *o, float focal);
 
 typedef struct PnpReport {
     int status;          /* 0 ran (see accepted), -1 input, -2 arena, -3 too few matches, -4 no model */
     int accepted;        /* the pose passed every acceptance test */
-    int reject_reason;   /* 0 none, 1 inliers, 2 ratio, 3 rival, 4 refine failed, 5 covariance */
+    int reject_reason;   /* 0 none, 1 inliers, 2 ratio, 3 rival, 4 refine failed, 5 covariance, 6 tilt */
     int iterations;      /* samples drawn, rival search included */
     int rival_samples;   /* samples of the rival search */
     int hypotheses;      /* P3P solutions scored on all matches */
@@ -69,6 +72,7 @@ typedef struct PnpReport {
     int inliers;         /* final, after refine and re-marking */
     float rms_px;        /* pose-only RMS over the inliers (refine), else 0 */
     float sigma_rot_deg, sigma_pos; /* from the pose-only covariance (refine), else 0 */
+    float tilt_err_deg;  /* vio_pnp_ransac_up: angle between the final pose's up and up_c */
 } PnpReport;
 
 /* n matches: unit bearings (fx, fy, fz) and world points (X, Y, Z), SoA. cam, u, v (the pixels
@@ -77,6 +81,20 @@ typedef struct PnpReport {
 int vio_pnp_ransac(int n, const float *fx, const float *fy, const float *fz, const float *X, const float *Y,
                    const float *Z, const VioCamera *cam, const float *u, const float *v, float R_wc[9], float p_wc[3],
                    unsigned char *inlier, VioArena *arena, const PnpOptions *opt, PnpReport *rep);
+
+/* Gravity-aligned 2-point absolute pose (4-DoF): up_c = unit world up (z, against gravity) in the
+ * camera frame, from the IMU attitude (roll/pitch); y: 2 unit bearings, x: 2 world points (z up).
+ * R, t: world to camera with R e_z = up_c exactly. Returns the number of solutions (0..2). */
+int vio_p2p_up(const float up_c[3], const float y[6], const float x[6], float R[2][9], float t[2][3]);
+
+/* vio_pnp_ransac with the gravity direction known: samples of 3 (2-point solver + 1 check), so
+ * the samples needed drop from w^-4 to w^-3 and the tilt is never guessed. The refine is the same
+ * 6-DoF pose-only GN (the tilt is not forced), then the final pose's up must agree with up_c
+ * within max_tilt_deg (a wrong pose that fits the matches seldom keeps the gravity right). */
+int vio_pnp_ransac_up(int n, const float *fx, const float *fy, const float *fz, const float *X, const float *Y,
+                      const float *Z, const float up_c[3], const VioCamera *cam, const float *u, const float *v,
+                      float R_wc[9], float p_wc[3], unsigned char *inlier, VioArena *arena, const PnpOptions *opt,
+                      PnpReport *rep);
 
 #ifdef __cplusplus
 }
