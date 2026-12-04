@@ -42,6 +42,9 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 - **정확도:** `evo`로 ATE(SE3/Sim3 정렬)와 RPE를 계산한다. 같은 데이터에서 VINS-Fusion(mono+IMU)을 baseline으로 돌린다.
 - **비용:** PC 실행 시간이 아니라 **phase별 연산 수와 메모리 최대 사용량**을 주 지표로 쓴다. PC 시간은 참고로만 적는다.
 - **재현성:** 모든 결과는 스크립트 하나로 재생성할 수 있어야 한다. 각 결과에 commit hash와 설정을 기록한다.
+- **실시간 실행 보호:** VINS 실시간 재생(ROS bag 속도) 중에는 빌드와 테스트 실행 모두 `nice -n 19`, `-j1`로 한다. 몇 초짜리 테스트도 메시지 처리 지연으로 결과를 바꿀 수 있다.
+- **검증 순서:** 합성 검증은 구현의 정확성 확인용이다. 모듈의 채택 여부는 실데이터 결과로만 판단한다. 합성으로만 검증된 모듈이 쌓이면 새 구현보다 실데이터 검증을 먼저 한다(2026-12-04 리뷰, `TODO.md`).
+- **지상 로봇 데이터:** OpenLORIS-Scene(T265 stereo + IMU, D435i, 휠 odom, GT; `reports/openloris.md`). 목표 제품(로봇청소기)의 평면 운동, 정지, 제자리 회전, 다중 세션 재위치추정을 평가한다.
 
 ## 2. 단계별 작업
 
@@ -120,6 +123,14 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   4. (완료, `reports/E3.md`) 정보 형태 prior + `ba_marginalize`, gauge 정합, 공유 bias random walk, 연산 모델. 연속 윈도우 합성 시뮬레이션에서 prior로 반복 16 → 4회. 소거된 KF의 host 점을 버리면(VINS식 재기준화의 이중 계산 제거) 60 s 위치 RMSE가 절반. 고유값 정리는 45배 비용에 이득 없음. float32 prior의 약한 방향 정밀도 한계는 오프라인 double 기준선으로 오차 비중을 분리한 뒤, core에서는 float32 square-root(QR) 형태를 검토한다(타깃 DSP에 fp64 벡터 유닛 없음).
   5. (권장 구성 확정, `reports/E3.md`) VINS-Fusion 어댑터로 11개 시퀀스 평가. float32 정보 형태 prior는 실데이터에서 부정치가 되고, KF0 6-DoF 고정이 정확한 prior를 망쳤다. **square-root(QR) prior + 4-DoF gauge(기준 KF yaw/위치) + prior의 gauge 방향 투영**으로 혼돈 시퀀스 발산 1/20(VINS 3/20), 소거 1회 1.09M. VINS 자체가 실행마다 ±10%, V2 계열 1/5 발산하므로 완료 기준은 "발산률 ≤ VINS, ATE가 VINS 실행 분포 안"으로 판정한다(반복 통계). 공유 bias 유지. 남은 것: V2_02 정확도, warm start와 radius 이어받기.
   6. 같은 어댑터로 비용/품질 ablation: BA 점 공간 균등 상한과 점당 관측 상한, Powell dogleg(거부 step 재분해 없음), lazy relinearization, 오래된 KF 부분 동결, 역깊이 선최적화, 후반 redescending polish와 적응형 Huber.
+- **실행 계획 2단계 (초기화 품질과 재초기화, 진행 중, `reports/E3.md`):**
+  - 런타임 실패 감지기를 만들었다. 규칙은 cost > 5000 × 5, solve 실패, |v| > 4 m/s × 5, 위치 도약 > 5 m/s × 3이다.
+  - 감지하면 VINS `failureDetection()` 경로로 재초기화한다. 이 경로의 데드락도 고쳤다.
+  - 기록된 514회 재생에서 위치 도약 규칙은 오탐 0/460, 감지 53/54였다.
+  - 혼돈 셋 × 5회 실측에서 감지 3건은 모두 실제 발산이었고, 재초기화 후 복구했다.
+  - 남은 것:
+    - 재초기화 직후 품질 판정과 격한 구간 재초기화 보류.
+    - 임계가 플랫폼 속도에 묶인 문제. 지상 로봇은 휠 odom 불일치 검사로 바꾼다.
 
 ### E4. 매 frame 경로 + 키프레임 분리
 
@@ -149,6 +160,13 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - 백엔드 실행 빈도가 E3 대비 얼마나 줄었는지 보고한다.
   - KLT 초기값 방식별(예측 없음 / 등속 / 자이로) 추적 길이 분포와 ATE. UZH-FPV를 반드시 포함한다.
   - 전 시퀀스에서 발산 없음. 실패가 감지되면 재초기화나 복귀로 이어져야 한다.
+
+- **진행 (2026-12-04, `reports/E4.md`):**
+  - 구현하고 합성 검증한 모듈: 카메라 모델(radtan/KB4, 해석적 Jacobian), 자이로 회전 예측, 지연 LUT, KLT 추적기와 `track_bench`, pose-only GN, 다시점 삼각측량과 역깊이 seed, 자이로 보상 2-point RANSAC.
+  - **실데이터 검증은 아직 없다.** 다음은 `track_bench` 전체 실행(예측 방식 3종 + 2-point)이다.
+  - 리뷰에서 나온 보완점:
+    - pose-only 연산량: 점·반복당 mul 약 240. Jacobian 고정 GN과 비교한다.
+    - seed 공분산 과신: BA prior로 쓰지 못하게 코드에서 막는다.
 
 ### E4b. (비교) MSCKF식 매 frame 갱신
 
@@ -203,6 +221,11 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
     - 키프레임 수가 작으면 전수 해밍 매칭(XOR + popcount)을 쓴다.
     - 키프레임 수가 크면 BoW(DBoW2식 어휘 트리) 또는 전역 descriptor를 쓴다. 어휘 크기는 메모리 예산 안에서 정한다.
   - **기하 검증:** 2D-3D 매칭 후 PnP RANSAC(EPnP 또는 P3P)으로 pose를 구하고, 인라이어 수와 재투영 오차로 수락 여부를 정한다.
+    - (구현, `reports/E7.md`) Lambda Twist P3P(float32) + 4점 RANSAC(MSAC, 방향 벡터 오차라 fisheye 가능).
+    - 최적 모델의 외곽점에서 **경쟁 가설**을 따로 탐색한다. 반복 구조나 비슷하게 생긴 다른 장소를 거르는 용도다.
+    - pose-only GN으로 다듬은 뒤 수락 판정을 한다: 인라이어 수와 비율, 경쟁 가설 비율, 공분산.
+    - 합성 결과: 잘못된 지도와 반복 구조에서 오수락 0.
+    - **중력 고정 2점 절대 자세(4-DoF)**를 다음에 추가한다. IMU roll/pitch를 쓰면 샘플이 2점이라 외곽점이 많아도 강하다.
   - **좌표계 정렬 및 `odom`/`map` 분리:** IMU로 중력 방향을 알기 때문에, VIO 좌표계와 지도 좌표계 사이는 4-DoF(yaw + 위치)로 정렬한다. 실시간 VIO는 점프 없는 연속 `odom` pose만 출력하고, 루프 클로저·재위치 추정 보정은 별도 4-DoF `map → odom` 변환(pose graph)으로 분리한다.
   - **지도 저장/불러오기:** 직렬화 형식을 정의해 다음 세션에서 재사용한다(multi-session).
   - **core 범위:** 해밍 매칭, PnP, pose graph는 core 규칙(float32, arena, 계측)을 따른다. descriptor 추출은 E4처럼 OpenCV를 써도 되고, 비용은 해석적 모델로 추정한다.
@@ -210,6 +233,7 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
   - EuRoC는 같은 장소를 여러 번 녹화했다(MH_01~05는 같은 기계실, V1_*와 V2_*는 각각 같은 방).
     - 한 시퀀스로 지도를 만들고, 같은 장소의 다른 시퀀스에서 임의 시점 N개를 골라 재위치 추정을 시도한다.
   - **kidnapped 시나리오:** 시퀀스 중간의 영상과 IMU를 몇 초 잘라 낸다. 복귀까지 걸린 시간과 복귀 후 정확도를 잰다.
+  - **OpenLORIS 다중 세션 (제품 목표에 가장 가까움, 1순위):** 같은 장소(office, home, cafe)를 다른 시점에 녹화한 시퀀스가 있다. 한 시퀀스로 지도를 만들고 다른 시퀀스에서 재위치추정을 시도해 GT로 판정한다. 지상 로봇 시점(평면 운동)이다.
   - **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, 4-DoF pose graph)을 켠 조건, 가능하면 ORB-SLAM3 multi-map. 둘 다 GPL이므로 실행해서 비교만 한다.
 - **완료 기준:**
   - 재위치 추정 성공률(precision/recall)과 오검출(잘못된 위치를 수락한 경우) 비율. 오검출은 0을 목표로 한다.
@@ -220,7 +244,16 @@ phase 구분: `frontend_track`, `pose_only`, `depth_filter`, `ba_linearize`, `ba
 ### 장기 / 병렬 확장 트랙 (세부는 `TODO.md`)
 
 - **실내 지상 로봇(2D 주행) VIO 확장:** 6-DoF VIO 코어를 유지한 채 옵션 factor로 결합한다 — 휠 오도메트리 / 깊이(RGB-D·ToF·스테레오) factor(스케일 보강), ZUPT(정지 감지·$v=0$ soft prior·gyro bias 갱신), 평면 주행 soft prior(하드 고정 금지).
+  - 데이터: OpenLORIS-Scene 변환 완료(`reports/openloris.md`). 평가 전에 센서 간 시간 동기화를 확인한다.
+  - 실패 감지는 속도 상한·위치 도약 대신 휠 속도와 VIO 속도의 불일치로 한다.
+  - 우선순위는 휠 odom 불일치 감지, ZUPT, 휠 odom preintegration factor 순이다.
 - **로컬 매핑 병렬 트랙 (3D Projective TSDF → 2D z-band ESDF):** VIO 모션 트래킹과 깊이 기반 로컬 매핑 파이프라인을 분리한다. Voxel-centric Projective TSDF(고정 크기 voxel block 스트리밍) → 차체 높이 대역 2D 투영 → Separable 1D EDT / 2D Chamfer로 Nav2용 2D occupancy/ESDF 생성.
+  - 1차 구현과 합성 검증 완료(`reports/mapping.md`).
+  - 남은 것:
+    - 실데이터: OpenLORIS D435i 깊이.
+    - z-band를 로봇 base 기준으로 바꾸기.
+    - 복셀당 나눗셈 제거.
+    - VIO 재초기화·큰 자세 수정과의 연동. 분리된 파이프라인이라도 좌표계 끊김 이벤트는 받아야 한다.
 
 ## 3. 보고서 템플릿 (`reports/E<n>.md`)
 

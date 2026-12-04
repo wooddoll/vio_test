@@ -2,6 +2,51 @@
 
 dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목은 `[x]`로 표시하고 결과 위치를 적는다.
 
+## 개발 리뷰와 우선순위 (2026-12-04)
+
+지금까지의 진행을 돌아본 결과다. 아래 각 절의 할 일에도 같은 내용을 반영했다.
+
+**가장 큰 문제: 실데이터 검증보다 구현이 앞서 있다.**
+- E4/E5 모듈(KLT + 자이로 예측, 2-point RANSAC, pose-only GN, 삼각측량, depth seed, sparse alignment), E7 기하 검증, 로컬 매핑은 모두 **합성 데이터로만** 검증했다.
+- `track_bench`는 E4 첫 커밋 때 만들어 두고 전체 실행을 한 번도 하지 않았다.
+- 새 모듈을 더 쌓기 전에 이미 만든 것을 실데이터에 올리는 것이 먼저다.
+
+**보완할 점**
+
+| 분야 | 문제 | 조치 (해당 절) |
+|---|---|---|
+| E3 실패 감지 | 위치 도약 5 m/s와 속도 4 m/s 임계는 EuRoC 기체 속도에 묶인 값이다. cost 규칙은 넓은 집합에서 오탐 52/460이라 단독으로 쓸 수 없다 | 지상 로봇은 휠 속도와 VIO 속도의 불일치 검사로 바꾼다 (지상 로봇 트랙) |
+| E3 재초기화 | 재초기화 직후 품질을 판정하지 않는다. 격한 구간 한가운데서도 재초기화한다(두 번째 구간 1.21 m) | 재초기화 직후 품질 판정, 격한 움직임 중 재초기화 보류 조건 (E3 2단계) |
+| OpenLORIS | T265 카메라, T265 IMU, GT(모캡/레이저) 시계가 같은지 확인하지 않았다 | 평가 전에 시간 동기화와 td 확인 (지상 로봇 트랙) |
+| 로컬 매핑 | z-band가 월드 z 기준이라 경사로나 문턱에서 로봇이 기울면 대역이 어긋난다 | 로봇 base 기준 대역으로 바꾼다 (로컬 매핑) |
+| 로컬 매핑 | 복셀마다 1/z 나눗셈(프레임당 15만 회)을 해서 DSP에서 비싸다 | 블록 단위 frustum 컬링, 역수 LUT 또는 증분 계산 (로컬 매핑) |
+| 로컬 매핑 | VIO가 재초기화하거나 자세를 크게 고치면 로컬 맵이 틀어지는데, 연결돼 있지 않다 | 재초기화·큰 수정 시 맵 비우기 또는 재정합 (로컬 매핑) |
+| pose-only GN | 점·반복당 mul 약 240이다 | Jacobian 고정 GN 변형과 비교 (E4) |
+| depth seed | 수렴 기준이 엄격할수록 3σ 포함률이 62%까지 떨어진다(과신) | 공분산을 BA prior로 쓰지 못하게 코드에서 막는다. 지금은 문서에만 있다 (E4) |
+| P3P | float32에서 근-퇴화 배치 실패율 0.1~0.6%(double은 0.02%) | RANSAC에서는 영향 없음. 기록만 한다 (`reports/E7.md`) |
+| 작업 방식 | VINS 실시간 실행 중에 nice 없이 테스트를 몇 초씩 돌렸다(rep_rj_1이 영향받았을 수 있음) | 벤치 중에는 빌드와 테스트 실행 모두 `nice -n 19` (dev_plan 1.3) |
+
+**추가 아이디어**
+- **OpenLORIS 다중 세션 재위치추정 벤치:** 같은 장소를 다른 날 녹화했고 GT가 있다. "저장된 지도로 재위치추정"이라는 제품 목표를 그대로 평가할 수 있어서, EuRoC 기반 E7 평가보다 제품에 가깝다.
+- **휠 odom 기반 실패 감지:** 지상 로봇에서는 속도 상한보다 정확하고 이르게 잡을 수 있다.
+- **ZUPT:** 휠과 IMU가 모두 정지를 가리키면 속도 0 prior를 넣고, 자이로 bias를 갱신하고, 키프레임 생성을 멈춘다. 정지와 제자리 회전이 많은 로봇청소기에 효과가 클 것이다.
+- **중력 고정 2점 절대 자세(4-DoF):** IMU로 roll/pitch를 알기 때문에 RANSAC 샘플이 2점으로 준다. 외곽점이 많아도 빨리 끝나고 퇴화에도 강하다.
+- **매핑과 VIO 연동:** 위 표의 재초기화·큰 수정 대응과 같은 항목이다.
+
+**우선순위 (안정성 우선 원칙에 따라)**
+1. 실데이터 검증
+   - `track_bench` 전체 실행(예측 방식 3종 + 2-point).
+   - OpenLORIS 시간 동기화 확인과 VINS 기준선.
+2. 지상 로봇 안정성
+   - 휠 odom 불일치 실패 감지.
+   - ZUPT.
+   - 휠 odom preintegration factor.
+3. 재위치추정
+   - 중력 고정 2점 PnP.
+   - descriptor 매칭과 키프레임 지도.
+   - OpenLORIS 다중 세션 벤치.
+4. 재초기화 품질 판정, 매핑 실데이터와 VIO 연동.
+
 ## E0 baseline
 
 - [x] 전체 실행: VINS mono(통계 패치), OpenVINS mono, Basalt × EuRoC 11 + UZH-FPV 5 (indoor_forward_5/6/7/9/10) (`scripts/run_e0.sh`, 2026-12-03 완료, 로그는 git 제외)
@@ -51,6 +96,8 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
      - [ ] 늦게 시작하는 위치 도약형 발산(rep_rv4 V2_03 같은)에서 도약 규칙이 실제로 감지를 앞당기는지 실측(이번 5회에는 없었음)
      - 임계는 플랫폼 최대 속도에 묶인 값(EuRoC 5 m/s). 지상 로봇은 휠 odom과의 불일치로 대체
    - [ ] 재초기화 품질: 격한 구간 한가운데서 재초기화한 두 번째 구간 1.21 m. 재초기화 직후 품질 판정(첫 solve cost) 연계
+     - 격한 움직임 중에는 재초기화를 보류한다(자이로 크기, 가속도 분산, 추적 비율 기준). 보류 중에는 IMU 전파만 하고, 실패로 기록한다
+     - 재초기화하면 로컬 맵(매핑 트랙)과 재위치추정 기준 좌표계에 알린다(좌표계 끊김 이벤트)
    - [ ] 낮은 임계로 재초기화 복구 경로 스트레스 실행(예: `VINS_CORE_REINIT=2,800`)
 3. **초기화 직후 격차(considerations 3 개선점 2):** V2_02 첫 20 s, MH_01 +12%, V1_03 +17%
    - [ ] 공유 bias random walk가 초기 불량 ba를 일찍 잠그는지: 초기화 후 2~5 s bias walk 완화 실험
@@ -128,11 +175,14 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 ## E4 frontend (dev_plan E4에 반영됨)
 
+- [ ] **(리뷰 1순위) `track_bench` 전체 실행:** EuRoC 11 + UZH-FPV, 예측 none / cv / gyro × FB만 / FB + 2-point(`--r2 1`). `scripts/run_track_bench.sh <NAME> all`. 결과는 `reports/E4.md` track_bench 절. 지금까지 합성 검증뿐이다
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
+  - [x] 회전 전용 예측 구현(`vio/frontend.h`, 왜곡 포함 unproject → R → project), 합성 검증(`reports/E4.md`). 실데이터 비교는 위 track_bench 전체 실행으로
 - [ ] 추적 손실과 실패 정책: 재검출, IMU-only 유지 시간 상한, 실패 판정(잔차, bias, IMU-only 구간 길이), 재초기화. 실패 횟수와 IMU-only 구간 길이 보고
 - [ ] 자이로 KLT 초기값은 왜곡 포함 `unproject → R → project` 경로로(광각/어안, considerations 5). 반복적인 unproject는 저해상도 왜곡 LUT(7.1)로
 - [ ] (내 제안) 예측 불확실성에 맞춘 KLT 시작 레벨: 자이로/IMU 예측이 좋으면(예측 공분산이 작으면) 상위 피라미드를 건너뛰고 낮은 레벨에서 시작. 상위 레벨 패치 축소(7.1)와 함께 측정
 - [ ] KLT outlier 제거: Forward-Backward vs 자이로 보상 2-point RANSAC / pose-only 재투영 검정 (considerations 5)
+  - [x] 2-point RANSAC(회전 전용 모델 포함) 구현과 합성 검증: 재현율 97~99.7%, 외점 유출은 에피폴라 한계(참 R,t) 근처. `track_bench --r2 1` 연결. 실데이터 비교 대기
 - [ ] IC-KLT(키프레임 기준 패치의 gradient와 H⁻¹ 1회 계산, 7.1)와 기존 forward-additive KLT 비교: 연산량, 드리프트
 - [ ] KLT 추적 안정성 ablation: 피라미드 스케일 배율(`2.0` vs `√2 ≈ 1.414`) vs `2.0` 피라미드 + IC-KLT 패치 Affine Warp(예측 포즈로 스케일·회전 보상). 트랙 생존율, 트랙 길이, 실패 횟수, 피라미드 생성/추적 연산량 및 이미지 접근량 비교 (considerations 5)
 - [ ] 키프레임 검출: 격자 버킷팅 + 최소 거리, FAST vs GFTT, 빈 셀 ROI만 검출(lazy detection), 진행 방향 경계 우선, 신규 코너 sub-pixel 정밀화, 멀티레벨 검출(level 저장 → KLT 종료 레벨, 분산, BA 가중치) (considerations 5, 7.1)
@@ -140,7 +190,11 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - [ ] 놓친 랜드마크 재투영 구출(10~30개만 국소 KLT 1~2회, 7.1): 왕복·회전 복귀 구간 장기 트랙
 - [ ] 전처리 2단계: 지연 LUT vs 패치 정규화(zero-mean/ZNCC, `a·I+b`), 밝기 급변 시 LUT 리셋 규칙. 노출 시간 메타데이터 보정(7.1)은 EuRoC/UZH-FPV에 노출값이 없으므로 타겟 센서 단계로
 - [ ] depth filter vs KLT 트랙 다중 뷰 삼각측량, 순수 회전/정지/저시차 구간 seed 갱신 보류 (considerations 5)
-- [ ] pose-only GN: Huber + outlier 제거, IMU 예측 prior 가중치, "최신 BA 완료 KF 상태 + 이후 preintegration" 기준 인터페이스(비동기 BA 대비) (considerations 5)
+  - [x] 다시점 삼각측량과 역깊이 seed(Vogiatzis) 구현과 합성 검증. seed는 과신한다(수렴비 1000에서 3σ 포함 62%)
+  - [ ] seed 공분산이 BA prior로 들어가지 못하게 코드에서 막는다(초기 깊이로만 사용, API 주석과 검사)
+- [x] pose-only GN: Huber + outlier 제거, IMU 예측 prior 가중치, "최신 BA 완료 KF 상태 + 이후 preintegration" 기준 인터페이스(비동기 BA 대비) (considerations 5). 합성 검증(`reports/E4.md`)
+  - [ ] 연산 절감: 점·반복당 mul 약 240. Jacobian 고정 GN(첫 반복 Jacobian 재사용)과 정확도·연산 비교
+  - [ ] 실데이터: VINS 키프레임 사이 프레임에서 pose-only 출력 vs GT
 - [ ] 키프레임 정책과 정지 판정(ZUPT 연계), 초기화 트리거는 자이로 보상 잔여 광류(평행이동 시차) 기준(7.3), MH_04식 시작 직후 흔들림 대응
 - [ ] 동적 물체 사전 마스킹(자이로 보상 후 다수와 불일치하는 광류, 7.3)
 
@@ -187,7 +241,11 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 - **진행 (2026-12-04): 기하 검증 코어 구현, 합성 검증** → [reports/E7.md](reports/E7.md)
   - `vio_p3p`(Lambda Twist, float32), `vio_pnp_ransac`(4점 샘플, MSAC, 경쟁 가설 탐색, pose-only 다듬기, 수락 판정).
   - 합성: 외곽점 50%까지 50/50 성공. 잘못된 지도 600회와 반복 구조 50% 50회에서 오수락 0. 시도당 mul 약 1.4 M.
-  - 다음: 중력 고정 2점 절대 자세(4-DoF), descriptor 매칭과 키프레임 지도, OpenLORIS 다중 세션 벤치.
+  - 다음:
+    - [ ] 중력 고정 2점 절대 자세(4-DoF, IMU roll/pitch). 같은 RANSAC, 경쟁 가설, 수락 판정 틀에 붙이고 P3P와 성공률, 반복 수, 오수락 비교
+    - [ ] descriptor(ORB/BRIEF, 해밍) 매칭과 키프레임 지도(저장/불러오기)
+    - [ ] **OpenLORIS 다중 세션 벤치(평가 1순위):** 같은 장소(office/home/cafe)의 한 시퀀스로 지도를 만들고 다른 시퀀스에서 재위치추정. 성공률, 오수락, 오차를 GT로 잰다. EuRoC 평가보다 제품(로봇청소기 전원 켜기, kidnapped)에 가깝다
+    - [ ] 수락 판정 임계(σ_pos 0.10 m, 경쟁 가설 비율 2)를 실데이터 잡음으로 다시 정한다
 - **추가 ablation 후보:** orientation histogram 사전 필터(considerations 6: RANSAC 반복 수, 성공률, 오검출률), 경량 전역 기술자로 1차 Top-K(저해상도 썸네일 SAD 또는 KF ORB 비트 다수결 32 B/KF, 7.3) vs BoW.
 
 ### 병행 트랙: 로컬 매핑 (3D Projective TSDF → 2D z-band ESDF)
@@ -205,6 +263,9 @@ VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분
   - [x] 2D EDT(정확) vs Chamfer 3×3/5×5: 과대추정 평균 4.6/1.1%, 최대 8.2/2.7%. 128×128 정확 EDT mul 98 k + add 340 k + div 91 k
   - [ ] Fast Sweeping 비교
   - [ ] block 크기(`8³` vs `16³`) 및 truncation 거리/해상도별 메모리·정확도 트레이드오프 측정
+  - [ ] (리뷰) z-band를 로봇 base 기준으로: 지금은 월드 z라 경사로·문턱에서 로봇이 기울면 대역이 어긋난다. 복셀 z 대신 base 좌표계 높이(또는 지면 추정 기준)로 투영
+  - [ ] (리뷰) 복셀당 1/z 나눗셈 제거: 블록 단위 frustum 컬링, 블록 안 증분 투영, 역수 LUT
+  - [ ] (리뷰) VIO 연동: 재초기화나 큰 자세 수정(재위치추정, 루프)이 오면 로컬 맵을 비우거나 블록 pose를 보정. 지금은 연결이 없다
 
 ### 실내 지상 로봇 VIO 확장 (E3/E4 이후 옵션 트랙)
 
@@ -212,7 +273,10 @@ VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분
 
 - **배경:** 지상 주행은 가속도 여기가 부족해 단안+IMU 스케일이 표류하기 쉽고, 문턱·경사로·진동 때문에 3-DoF 하드 고정은 위험하다.
 - **할 일:**
-  - [ ] 실내 지상 로봇 벤치마크 데이터셋 선정(예: OpenLORIS-Scene 등 wheel odom / RGB-D / IMU 포함 시퀀스)
+  - [x] 실내 지상 로봇 벤치마크 데이터셋 선정: OpenLORIS-Scene 14개 시퀀스 변환 완료(T265 stereo/IMU, D435i, 휠 odom, GT, `reports/openloris.md`)
+  - [ ] 시간 동기화 확인: T265 카메라, T265 IMU(자이로 200 Hz, 가속도 62 Hz 보간 병합), 휠 odom, GT 시계가 같은지. 회전 구간 자이로 적분 vs 영상 회전 상호상관으로 td 추정
+  - [ ] VINS 기준선(T265 stereo/mono + IMU) 실행과 ATE(`gt_imu.csv` 기준, 레버암 0.927 m 주의). 평면 운동이라 IMU 초기화가 불안정할 수 있는지 먼저 본다
+  - [ ] 휠 odom 기반 실패 감지: 휠 속도와 VIO 속도(base 좌표계로 변환)의 불일치가 K회 연속이면 실패. 속도 상한·위치 도약 규칙의 지상 로봇판. 미끄러짐(휠 공회전)과 구분할 임계 측정
   - [ ] E3 최적화기에 옵션 factor 확장점 반영: **ZUPT**(정지 시 $v=0$ soft prior + 키프레임/BA 중단), **평면 주행 soft prior**(z/roll/pitch 약한 공분산), **wheel odom preintegration factor**, **depth factor**
   - [ ] 단안+IMU 기본선 대비 옵션 factor 조합별 ATE·스케일 오차·연산량 변화 비교
 
