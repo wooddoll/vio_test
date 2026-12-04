@@ -244,8 +244,10 @@ int ba_marginalize(const BaProblem *problem, const BaState *state, const BaOptio
 /* Shared-bias prior: bias random walk over dt seconds (sigma^2 = acc_w^2 dt, gyr_w^2 dt) is
  * added to the bias covariance of the prior (exact in information form, rank-6 update; with
  * has_sqrt: b = b' - S u, S = Q^1/2, u ~ N(0, I) eliminated by QR of the first 6 rows of R).
- * Call when the window slides by dt. */
-void ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w);
+ * Call when the window slides by dt. Scratch (~7.5 KB at dim 96) comes from arena and is
+ * released before returning. Returns 0 (also when there is nothing to do), -1 without an
+ * arena, -2 if the arena is too small (prior unchanged). */
+int ba_prior_bias_walk(BaPrior *prior, float dt, float acc_w, float gyr_w, VioArena *arena);
 
 /* Information of a visual-inertial prior along its gauge directions (orthonormalized:
  * translation x, y, z, then yaw about gravity), q_j = n_j^T H n_j / (trace H / dim).

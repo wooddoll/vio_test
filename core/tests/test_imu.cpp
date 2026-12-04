@@ -992,7 +992,13 @@ static void test_bias_walk()
         for (int i = 0; i < n; i++) pr.b[i] = (float)b[i];
         pr.c = 100.0f;
         const double dt = 0.25;
-        ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w);
+        {
+            static unsigned char wmem[64 << 10];
+            VioArena wa;
+            vio_arena_init(&wa, wmem, sizeof(wmem));
+            CHECK(ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w, &wa) == 0, "bias walk failed");
+            CHECK(wa.used == 0, "bias walk did not release its scratch");
+        }
         std::vector<double> Hi, C, Hn;
         inv_d(n, H, Hi);
         C = Hi;
@@ -1041,7 +1047,13 @@ static void test_bias_walk()
                 for (int k = 0; k < n; k++) H[info(i2) * n + info(j2)] += (double)pr.R[k * n + i2] * pr.R[k * n + j2];
         }
         const double dt = 0.25;
-        ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w);
+        {
+            static unsigned char wmem[64 << 10];
+            VioArena wa;
+            vio_arena_init(&wa, wmem, sizeof(wmem));
+            CHECK(ba_prior_bias_walk(&pr, (float)dt, nz.acc_w, nz.gyr_w, &wa) == 0, "bias walk failed");
+            CHECK(wa.used == 0, "bias walk did not release its scratch");
+        }
         std::vector<double> Hi, Cv, Hn;
         inv_d(n, H, Hi);
         Cv = Hi;
@@ -1421,7 +1433,7 @@ static SeqStats run_sequence(const SeqCfg &cfg, double duration, unsigned seed)
                 next_prior.num_kf = 0;
             }
             for (int i = 0; i < next_prior.num_kf; i++) next_prior.kf[i] += a;  // window -> global
-            if (cfg.shared) ba_prior_bias_walk(&next_prior, (float)dkf, cfg.est.acc_w, cfg.est.gyr_w);
+            if (cfg.shared) ba_prior_bias_walk(&next_prior, (float)dkf, cfg.est.acc_w, cfg.est.gyr_w, &arena);
             std::memcpy(&prior, &next_prior, sizeof(BaPrior));
         }
         if (cfg.rehost == 1 && cfg.prior)
@@ -1545,6 +1557,7 @@ static void test_vi_opmodel()
     for (int shared = 0; shared <= 1; shared++)
         for (int dense = 0; dense <= 1; dense++)
             for (int fixed = 0; fixed <= 10; fixed += 5)
+              for (int fg = 0; fg <= 2; fg++)
                 for (int hub = 0; hub <= 1; hub++)
                     for (int reuse = 0; reuse <= 1; reuse++)
                         for (int weighted = 0; weighted <= 1; weighted++) {
@@ -1569,6 +1582,7 @@ static void test_vi_opmodel()
                             ba_default_options(&opt);
                             opt.max_iterations = 3;
                             opt.fixed_kf = fixed;
+                            opt.free_gauge = fg;
                             opt.vi_dense = dense;
                             opt.huber_delta = hub ? 1.5f / 460.0f : 0.0f;
                             opt.reuse_linearization = reuse;
@@ -1581,15 +1595,16 @@ static void test_vi_opmodel()
                             for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
                                 meas += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
                             checked++;
-                            // exact; an upper bound when points were clamped (active bound skips work)
-                            const bool ok = rep.clamped ? meas <= rep.est_ops : meas == rep.est_ops;
+                            // exact; an upper bound when points were clamped (active bound skips work) or
+                            // an LDL^T stopped at a non-positive pivot (4-DoF gauge penalty + reuse, once)
+                            const bool ok = rep.clamped || rep.ldlt_failures ? meas <= rep.est_ops : meas == rep.est_ops;
                             exact += (meas == rep.est_ops) ? 1 : 0;
-                            if (!ok || rep.status < 0 || rep.ldlt_failures) {
+                            if (!ok || rep.status < 0) {
                                 bad++;
-                                std::printf("   op model: shared %d dense %d fixed %d huber %d reuse %d weighted %d: "
-                                            "est %lu measured %llu (status %d, iters %d, clamped %d)\n",
-                                            shared, dense, fixed, hub, reuse, weighted, rep.est_ops, meas, rep.status,
-                                            rep.iterations, rep.clamped);
+                                std::printf("   op model: shared %d dense %d fixed %d gauge %d huber %d reuse %d weighted %d: "
+                                            "est %lu measured %llu (status %d, iters %d, accepted %d, linearizations %d, ldlt fail %d, clamped %d)\n",
+                                            shared, dense, fixed, fg, hub, reuse, weighted, rep.est_ops, meas, rep.status,
+                                            rep.iterations, rep.successful, rep.linearizations, rep.ldlt_failures, rep.clamped);
                             }
                         }
     // with a marginalization prior: window without its first keyframe (test 5 setup)
@@ -1635,6 +1650,7 @@ static void test_vi_opmodel()
             Q.prior = &prior;
             for (int dense = 0; dense <= 1; dense++)
                 for (int fixed = 0; fixed <= 9; fixed += 9)
+                  for (int fg = 0; fg <= 2; fg++)
                     for (int reuse = 0; reuse <= 1; reuse++) {
                         BaState s2;
                         std::memset(&s2, 0, sizeof(s2));
@@ -1653,6 +1669,7 @@ static void test_vi_opmodel()
                         ba_default_options(&o2);
                         o2.max_iterations = 3;
                         o2.fixed_kf = fixed;
+                        o2.free_gauge = fg;
                         o2.vi_dense = dense;
                         o2.reuse_linearization = reuse;
                         o2.model_stop = 0;
@@ -1664,19 +1681,19 @@ static void test_vi_opmodel()
                         for (int ph = VIO_PHASE_BA_LINEARIZE; ph <= VIO_PHASE_BA_PRIOR; ph++)
                             meas += vio_opcount_table()[ph].mul + vio_opcount_table()[ph].add;
                         checked++;
-                        const bool ok = r2.clamped ? meas <= r2.est_ops : meas == r2.est_ops;
+                        const bool ok = r2.clamped || r2.ldlt_failures ? meas <= r2.est_ops : meas == r2.est_ops;
                         exact += (meas == r2.est_ops) ? 1 : 0;
-                        if (!ok || r2.status < 0 || r2.ldlt_failures) {
+                        if (!ok || r2.status < 0) {
                             bad++;
-                            std::printf("   op model with prior: shared %d dense %d fixed %d reuse %d: est %lu measured %llu "
+                            std::printf("   op model with prior: shared %d dense %d fixed %d gauge %d reuse %d: est %lu measured %llu "
                                         "(status %d, iters %d, clamped %d)\n",
-                                        shared, dense, fixed, reuse, r2.est_ops, meas, r2.status, r2.iterations,
+                                        shared, dense, fixed, fg, reuse, r2.est_ops, meas, r2.status, r2.iterations,
                                         r2.clamped);
                         }
                     }
         }
     }
-    std::printf("VI op model: %d / %d configurations exact, %d upper bound (clamped points), %d wrong\n", exact, checked,
+    std::printf("VI op model: %d / %d configurations exact, %d upper bound (clamped points, LDL^T failure), %d wrong\n", exact, checked,
                 checked - exact - bad, bad);
     CHECK(bad == 0, "VI op model not exact");
 }

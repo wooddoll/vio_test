@@ -1043,14 +1043,17 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
     c.vi = problem_vi(P);
     c.shared = c.vi && P->imu_shared_bias;
     c.prior = (P->prior && P->prior->num_kf > 0) ? P->prior : nullptr;
-    layout(c, o->fixed_kf);
+    // free gauge (as in ba_solve): no fixed keyframe; 4-DoF adds a penalty on o->fixed_kf
+    const int fg = (o->free_gauge == 2 && !c.vi) ? 0 : o->free_gauge;
+    const int fk = fg ? -1 : o->fixed_kf;
+    layout(c, fk);
     const unsigned long nv = static_cast<unsigned long>(c.nv);
     unsigned long obs = 0, obs_hf = 0, obs_tf = 0, blocks = 0;
     for (int p = 0; p < P->num_points; p++) {
-        const bool hf = P->point_host[p] != o->fixed_kf;
+        const bool hf = P->point_host[p] != fk;
         unsigned long m = hf ? 1 : 0, tf = 0;
         const int b = P->point_obs_begin[p], e = P->point_obs_begin[p + 1];
-        for (int i = b; i < e; i++) tf += P->obs_kf[i] != o->fixed_kf ? 1 : 0;
+        for (int i = b; i < e; i++) tf += P->obs_kf[i] != fk ? 1 : 0;
         m += tf;
         obs += static_cast<unsigned long>(e - b);
         obs_tf += tf;
@@ -1068,7 +1071,9 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
         ldlt = 2 * nv * (nv - 1) + nv;
         for (unsigned long j = 0; j < nv; j++) ldlt += 3 * j + (nv - 1 - j) * (2 * j + 1);
     }
-    const unsigned long kterms = 8 * nv + 91 * (k - 1) + 1;  // damping, model, pose updates
+    const unsigned long kfree = fk >= 0 ? k - 1 : k;
+    // damping, model, pose updates; 4-DoF gauge: + 31 for its penalty (add_gauge) per pass
+    const unsigned long kterms = 8 * nv + 91 * kfree + 1 + (fg == 2 ? 31 : 0);
     out->initial = (hub ? 32 : 29) * obs + 8 * np + 63 * k * (k - 1) + 2 * 18 * k;
     // phase sums; np_hf cancels (schur -12, backsub +12)
     out->iteration = (hub ? 228 : 163) * obs + 300 * (obs_hf + obs_tf) + 72 * blocks + (hub ? 34 : 32) * np +
@@ -1091,7 +1096,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
         unsigned long acc = 0, cost = 0;
         for (int f = 0; f < P->num_imu; f++) {
             const ImuFactor &F = P->imu[f];
-            const unsigned long fixed = (F.kf_i == o->fixed_kf ? 6 : 0) + (F.kf_j == o->fixed_kf ? 6 : 0);
+            const unsigned long fixed = (F.kf_i == fk ? 6 : 0) + (F.kf_j == fk ? 6 : 0);
             const unsigned long nm = 30 - fixed - dup;
             acc += kImuEvalJ + dup * nr + nm * (2 * nr + 2) + nm * (nm + 1) / 2 * (2 * nr + 1) + nm;
             cost += kImuEval + 2 * nr;
@@ -1108,7 +1113,7 @@ extern "C" void ba_estimate_ops(const BaProblem *P, const BaOptions *o, BaOpEsti
         const BaPrior *pr = P->prior;
         const unsigned long n = static_cast<unsigned long>(pr->dim), nb = static_cast<unsigned long>(pr->num_kf);
         unsigned long fixed_in = 0;
-        for (int i = 0; i < pr->num_kf; i++) fixed_in += pr->kf[i] == o->fixed_kf ? 6 : 0;
+        for (int i = 0; i < pr->num_kf; i++) fixed_in += pr->kf[i] == fk ? 6 : 0;
         const unsigned long m = n - fixed_in;
         const unsigned long dx = nb * (86 + (pr->vi ? 3 : 0) + (pr->vi && !pr->shared_bias ? 6 : 0)) +
                                  (pr->vi && pr->shared_bias ? 6 : 0);
@@ -1294,6 +1299,13 @@ int qr_columns(float *A, int C, int M, int *ri, int prow, int j0, int j1, int *p
         for (int p = prow; p < M; p++)
             if (A[ri[p] * C + j] != 0.0f) L[k++] = p;
         if (k == 0) continue;
+        if (k == 1) {  // a lone rounding remnant (see below) is no pivot either
+            const float a = A[ri[L[0]] * C + j];
+            if (!(a * a > 1e-30f)) {
+                A[ri[L[0]] * C + j] = 0.0f;
+                continue;
+            }
+        }
         if (L[0] != prow) {
             const int t = ri[prow];
             ri[prow] = ri[L[0]];
@@ -1624,7 +1636,9 @@ extern "C" int ba_marginalize(const BaProblem *P, const BaState *s_in, const BaO
     const int bs = c.vi ? (c.shared ? 9 : 15) : 6;
     int status = 0;
     float *Hf = nullptr, *Vm = nullptr;
-    if (!alloc(c, arena) || !(Hf = arena_array<float>(arena, nv * nv)) || !(Vm = arena_array<float>(arena, nv * nv))) {
+    // Hf / Vm (2 nv^2 floats, ~88 KB at nv 105) only for the information form
+    if (!alloc(c, arena) ||
+        (!mo->sqrt && (!(Hf = arena_array<float>(arena, nv * nv)) || !(Vm = arena_array<float>(arena, nv * nv))))) {
         status = -2;
     } else {
         // local copy of the state, origin at kf_m's camera center (translation only)
@@ -1998,33 +2012,44 @@ extern "C" void ba_prior_gauge_info(const BaPrior *pr, const float gravity[3], f
     }
 }
 
+namespace {
+// exponent bits all ones = inf or NaN; a bit test survives -ffast-math (which may fold
+// x - x to 0 and x != x to false)
+bool all_finite(const float *x, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, x + i, sizeof(u));
+        if ((u & 0x7F800000u) == 0x7F800000u) return false;
+    }
+    return true;
+}
+}  // namespace
+
 extern "C" int ba_prior_finite(const BaPrior *pr)
 {
     if (!pr) return 0;
     if (pr->num_kf == 0) return 1;
     const int n = pr->dim;
     if (n < 0 || n > VIO_PRIOR_MAX_DIM) return 0;
-    float acc = pr->c;  // x - x is NaN for inf and NaN, 0 otherwise
-    for (int i = 0; i < n * n; i++) acc += pr->H[i] - pr->H[i];
-    for (int i = 0; i < n; i++) acc += pr->b[i] - pr->b[i];
-    if (pr->has_sqrt) {
-        acc += pr->c0 - pr->c0;
-        for (int i = 0; i < n * n; i++) acc += pr->R[i] - pr->R[i];
-        for (int i = 0; i < n; i++) acc += pr->r[i] - pr->r[i];
-    }
-    return acc - acc == 0.0f;
+    if (!all_finite(&pr->c, 1) || !all_finite(pr->H, n * n) || !all_finite(pr->b, n)) return 0;
+    if (pr->has_sqrt && (!all_finite(&pr->c0, 1) || !all_finite(pr->R, n * n) || !all_finite(pr->r, n))) return 0;
+    return 1;
 }
 
-extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr_w)
+extern "C" int ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr_w, VioArena *arena)
 {
-    if (!pr || pr->num_kf == 0 || !pr->vi || !pr->shared_bias || !(dt > 0.0f)) return;
+    if (!pr || pr->num_kf == 0 || !pr->vi || !pr->shared_bias || !(dt > 0.0f)) return 0;
+    if (!arena) return -1;
     PhaseScope ps(VIO_PHASE_MARGINALIZE);
+    const size_t mark = vio_arena_mark(arena);
     if (pr->has_sqrt) {
         // R order has the bias first: only rows 0..5 involve it. Rows [R_b. | r_b] with
         // b = b' - S u, plus u ~ N(0, I):  [-R_bb S, R_b., r_b; I, 0, 0], QR over u then b'.
         const int n = pr->dim, C = 6 + n + 1;
         const real sa = vsqrt(real(acc_w) * acc_w * dt), sg = vsqrt(real(gyr_w) * gyr_w * dt);
-        float B[12 * (6 + VIO_PRIOR_MAX_DIM + 1)], v[12];
+        float *B = arena_array<float>(arena, 12 * C), v[12];  // ~7.5 KB: arena, not stack
+        if (!B) return -2;
         int ri[12], pivcol[12], L[12];
         memset(B, 0, sizeof(float) * 12 * C);
         for (int a = 0; a < 6; a++) {
@@ -2050,7 +2075,8 @@ extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr
         for (int p = pe; p < 12; p++) c0 += real(B[ri[p] * C + 6 + n]) * B[ri[p] * C + 6 + n];
         pr->c0 = to_f(c0);
         prior_info_from_sqrt(pr);
-        return;
+        vio_arena_release(arena, mark);
+        return 0;
     }
     const int n = pr->dim, o = n - 6;
     // Exact update for b_new = b_old + w, w ~ N(0, Q), Q = diag(acc_w^2 dt, gyr_w^2 dt):
@@ -2062,18 +2088,26 @@ extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr
     const real sa = vsqrt(real(acc_w) * acc_w * dt), sg = vsqrt(real(gyr_w) * gyr_w * dt);
     real sd[6];
     for (int a = 0; a < 6; a++) sd[a] = a < 3 ? sa : sg;
-    float A[36], d[6], id[6], tmp[VIO_PRIOR_MAX_DIM + 1];
+    float A[36], d[6], id[6];
     for (int a = 0; a < 6; a++)
         for (int b = 0; b < 6; b++)
             A[a * 6 + b] = to_f(sd[a] * pr->H[(o + a) * n + o + b] * sd[b] + real(a == b ? 1.0f : 0.0f));
     const int mc = n + 1;
-    float Y[6 * (VIO_PRIOR_MAX_DIM + 1)], Z[6 * (VIO_PRIOR_MAX_DIM + 1)];
+    float *Y = arena_array<float>(arena, 6 * mc), *Z = arena_array<float>(arena, 6 * mc);
+    float *tmp = arena_array<float>(arena, mc);
+    if (!Y || !Z || !tmp) {
+        vio_arena_release(arena, mark);
+        return -2;
+    }
     for (int a = 0; a < 6; a++) {
         for (int j = 0; j < n; j++) Y[a * mc + j] = to_f(sd[a] * pr->H[(o + a) * n + j]);
         Y[a * mc + n] = to_f(sd[a] * pr->b[o + a]);
     }
     memcpy(Z, Y, sizeof(float) * 6 * mc);
-    if (!small_spd_solve(6, A, Z, mc, d, id, tmp)) return;  // Z = (I + S H_bb S)^-1 Y
+    if (!small_spd_solve(6, A, Z, mc, d, id, tmp)) {  // Z = (I + S H_bb S)^-1 Y
+        vio_arena_release(arena, mark);
+        return 0;  // left unchanged (as before)
+    }
     for (int i = 0; i < n; i++)
         for (int j = i; j < n; j++) {
             real sum = pr->H[i * n + j];
@@ -2089,6 +2123,8 @@ extern "C" void ba_prior_bias_walk(BaPrior *pr, float dt, float acc_w, float gyr
     }
     memcpy(pr->b, tmp, sizeof(float) * n);
     pr->c = to_f(cc);
+    vio_arena_release(arena, mark);
+    return 0;
 }
 
 extern "C" float ba_sse(const BaProblem *P, const BaState *s)
