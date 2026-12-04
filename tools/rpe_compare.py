@@ -50,7 +50,7 @@ def main():
                 if len(v) >= 3 and med(v) > 0:
                     spreads.append((v[-1] - v[0]) / med(v))
                 x = med(v)
-                if gi == 0 or math.isnan(base) or math.isnan(x):
+                if gi == 0 or math.isnan(base) or math.isnan(x) or base == 0:
                     cells.append(f"{x:.3f} ({len(v)})")
                 else:
                     cells.append(f"{x:.3f} ({len(v)}, {100 * (x / base - 1):+.0f}%)")
