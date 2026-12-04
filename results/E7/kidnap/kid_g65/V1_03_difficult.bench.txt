@@ -1,0 +1,4 @@
+map: 149 keyframes, 758 keypoints/KF, 57 3D points/KF
+queries=167 few_matches=1 matches_p50=206 tilt_err_p50=0.89 tilt_err_p90=2.78 ms_p50=1763
+up  accepted=67 ok=0 wrong=0 rejected=100 (inliers 45 ratio 1 rival 6 refine 0 cov 17 tilt 12 input 19 conflict 0) err_m_p50=nan err_m_p90=nan err_deg_p50=nan err_deg_p90=nan iter_mean=2036
+p3p accepted=77 ok=0 wrong=0 rejected=90 (inliers 41 ratio 4 rival 22 refine 0 cov 3 tilt 0 input 18 conflict 2) err_m_p50=nan err_m_p90=nan err_deg_p50=nan err_deg_p90=nan iter_mean=5978

@@ -111,13 +111,32 @@ std::vector<Pose> read_gt(const std::string &seq)
     return g;
 }
 
-bool gt_at(const std::vector<Pose> &g, double t, Pose *out)
+// TUM trajectory "t x y z qx qy qz qw" (VIO output: body pose in the VIO world, z up)
+std::vector<Pose> read_tum(const std::string &path)
+{
+    std::vector<Pose> g;
+    std::ifstream f(path);
+    double t, x, y, z, qx, qy, qz, qw;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        if (std::sscanf(line.c_str(), "%lf %lf %lf %lf %lf %lf %lf %lf", &t, &x, &y, &z, &qx, &qy, &qz, &qw) != 8) continue;
+        Pose p;
+        p.t = t;
+        p.p = {x, y, z};
+        p.q = Eigen::Quaterniond(qw, qx, qy, qz).normalized();
+        g.push_back(p);
+    }
+    return g;
+}
+
+bool gt_at(const std::vector<Pose> &g, double t, Pose *out, double max_gap = 0.06)
 {
     if (g.size() < 2 || t < g.front().t || t > g.back().t) return false;
     auto it = std::lower_bound(g.begin(), g.end(), t, [](const Pose &p, double x) { return p.t < x; });
     if (it == g.begin()) it++;
     const Pose &b = *it, &a = *(it - 1);
-    if (b.t - a.t > 0.06) return false;  // gap in the GT (gt_openvins is 20 Hz: 0.0500001 s steps)
+    if (b.t - a.t > max_gap) return false;  // gap in the GT (gt_openvins is 20 Hz: 0.0500001 s steps)
     const double s = (t - a.t) / (b.t - a.t);
     out->t = t;
     out->p = a.p + s * (b.p - a.p);
@@ -257,17 +276,30 @@ int main(int argc, char **argv)
     const double min_par = a.count("--min-par") ? std::atof(a["--min-par"].c_str()) : 1.0;
     const int nbr = a.count("--nbr") ? std::atoi(a["--nbr"].c_str()) : 2;
     const int views = a.count("--views") ? std::atoi(a["--views"].c_str()) : 2;
+    // kidnapped evaluation: map keyframe poses from a VIO trajectory (instead of GT) within
+    // --map-time T0,T1 (absolute s); query up_c from a VIO trajectory within --query-time. Errors
+    // against GT are then not in the map frame: only accept / reject is tallied, the CSV carries
+    // the solved pose and the query's VIO pose (tools/e7/kidnap_eval.py)
+    const bool map_traj = a.count("--map-traj") > 0, query_traj = a.count("--query-traj") > 0;
+    const double traj_gap = 0.25;  // VIO output is ~10 Hz
+    auto trange = [&](const char *k) {
+        double lo = -1e18, hi = 1e18;
+        if (a.count(k)) std::sscanf(a[k].c_str(), "%lf,%lf", &lo, &hi);
+        return std::make_pair(lo, hi);
+    };
+    const auto mt = trange("--map-time"), qt = trange("--query-time");
     cv::Ptr<cv::ORB> orb = cv::ORB::create(std::atoi(a["--nfeat"].c_str()));
 
     // ---- map ----
-    const std::vector<Pose> gm = read_gt(a["--map"]);
+    const std::vector<Pose> gm = map_traj ? read_tum(a["--map-traj"]) : read_gt(a["--map"]);
     const Frames fm = read_frames(a["--map"]);
     std::vector<Kf> kfs;
     {
         const size_t i0 = size_t(mr.first * fm.img.size()), i1 = size_t(mr.second * fm.img.size());
         for (size_t i = i0; i < i1 && i < fm.img.size(); i++) {
             Pose g;
-            if (!gt_at(gm, fm.img[i].first, &g)) continue;
+            if (fm.img[i].first < mt.first || fm.img[i].first > mt.second) continue;
+            if (!gt_at(gm, fm.img[i].first, &g, map_traj ? traj_gap : 0.06)) continue;
             Kf k;
             k.t = fm.img[i].first;
             cam_pose(g, T_bc, &k.R_wc, &k.p_wc);
@@ -327,12 +359,14 @@ int main(int argc, char **argv)
 
     // ---- queries ----
     const std::vector<Pose> gq = read_gt(a["--query"]);
+    const std::vector<Pose> vq = query_traj ? read_tum(a["--query-traj"]) : std::vector<Pose>();
     const Frames fq = read_frames(a["--query"]);
     std::FILE *fcsv = a.count("--csv") ? std::fopen(a["--csv"].c_str(), "w") : nullptr;
     if (fcsv)
         std::fprintf(fcsv, "t,matches,tilt_err_deg,up_acc,up_inl,up_err_m,up_err_deg,up_reason,up_iter,p3p_acc,p3p_inl,"
                            "p3p_err_m,p3p_err_deg,p3p_reason,p3p_iter,cand_dist_m,up_rival_inl,up_rival_excl,up_rival_rot,up_rival_dist,"
-                           "up_ransac_inl,up_rms,up_sigma_pos,up_rx,up_ry,up_rz,up_dx,up_dy,up_dz\n");
+                           "up_ransac_inl,up_rms,up_sigma_pos,up_rx,up_ry,up_rz,up_dx,up_dy,up_dz,"
+                           "up_qw,up_qx,up_qy,up_qz,up_px,up_py,up_pz,vio_qw,vio_qx,vio_qy,vio_qz,vio_px,vio_py,vio_pz\n");
     std::vector<unsigned char> mem(16 << 20);
     struct Tally {
         int acc = 0, ok = 0, wrong = 0, rej = 0;
@@ -345,8 +379,10 @@ int main(int argc, char **argv)
     const size_t j0 = size_t(qr.first * fq.img.size()), j1 = size_t(qr.second * fq.img.size());
     for (size_t i = j0; i < j1 && i < fq.img.size(); i += q_step) {
         const double t = fq.img[i].first;
-        Pose g;
+        if (t < qt.first || t > qt.second) continue;
+        Pose g, gv;
         if (!gt_at(gq, t, &g)) continue;
+        if (query_traj && !gt_at(vq, t, &gv, traj_gap)) continue;
         Eigen::Matrix3d Rg;
         Eigen::Vector3d pg;
         cam_pose(g, T_bc, &Rg, &pg);
@@ -379,7 +415,13 @@ int main(int argc, char **argv)
         // gravity direction in the camera: raw accelerometer mean over the last 0.2 s
         Eigen::Vector3d upw_c = Rg.transpose() * Eigen::Vector3d::UnitZ();  // GT up in the camera
         Eigen::Vector3d up_c = upw_c;
-        if (up_gyro > 0.0) {
+        Eigen::Matrix3d Rv = Eigen::Matrix3d::Identity();  // query camera in the VIO world (query_traj)
+        Eigen::Vector3d pv = Eigen::Vector3d::Zero();
+        if (query_traj) {
+            // the VIO attitude after its reinitialization: gravity-aligned, yaw arbitrary
+            cam_pose(gv, T_bc, &Rv, &pv);
+            up_c = Rv.transpose() * Eigen::Vector3d::UnitZ();
+        } else if (up_gyro > 0.0) {
             // last good attitude T s ago (GT), propagated with the raw gyro and the bias snapshot
             // of that moment (what the VIO would do after losing tracking)
             Pose g0;
@@ -490,6 +532,8 @@ int main(int argc, char **argv)
         nmatch.push_back(n);
         double res[2][4] = {{0}};
         Eigen::Vector3d rerr[2] = {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+        Eigen::Matrix3d Rsol = Eigen::Matrix3d::Identity();  // accepted 2-point pose (map frame)
+        Eigen::Vector3d psol = Eigen::Vector3d::Zero();
         Eigen::Vector3d perr[2] = {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
         int reason[2] = {0, 0}, iters[2] = {0, 0}, acc[2] = {0, 0}, inl[2] = {0, 0};
         for (int mode = 0; mode < 2; mode++) {
@@ -506,7 +550,8 @@ int main(int argc, char **argv)
                     if (r.acc && ((r.p - cres[mode][b].p).norm() > 0.5 || rot_deg(r.R, cres[mode][b].R) > 10.0)) conflict = true;
             if (b >= 0 && !conflict) {
                 const Res &r = cres[mode][b];
-                const double em = (r.p - pg).norm(), ed = rot_deg(r.R, Rg);
+                if (mode == 0) Rsol = r.R, psol = r.p;
+                const double em = map_traj ? std::nan("") : (r.p - pg).norm(), ed = map_traj ? std::nan("") : rot_deg(r.R, Rg);
                 res[mode][0] = em, res[mode][1] = ed;
                 {
                     // world-frame rotation error (R_est * R_gt^T as a rotation vector, deg): a constant
@@ -518,7 +563,9 @@ int main(int argc, char **argv)
                 acc[mode] = 1;
                 inl[mode] = r.inl;
                 T.acc++;
-                if (em > 0.3 || ed > 5.0) {
+                if (map_traj) {
+                    // not in the GT frame: judged by tools/e7/kidnap_eval.py
+                } else if (em > 0.3 || ed > 5.0) {
                     T.wrong++;
                 } else {
                     T.ok++;
@@ -537,10 +584,12 @@ int main(int argc, char **argv)
         if (fcsv)
         {
             const Res r0 = cres[0].empty() ? Res() : cres[0][0];
-            std::fprintf(fcsv, "%.6f,%d,%.3f,%d,%d,%.4f,%.3f,%d,%d,%d,%d,%.4f,%.3f,%d,%d,%.3f,%d,%d,%.2f,%.3f,%d,%.3f,%.4f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f\n", t, n, terr,
+            const Eigen::Quaterniond qs(Rsol), qv(Rv);
+            std::fprintf(fcsv, "%.6f,%d,%.3f,%d,%d,%.4f,%.3f,%d,%d,%d,%d,%.4f,%.3f,%d,%d,%.3f,%d,%d,%.2f,%.3f,%d,%.3f,%.4f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f\n", t, n, terr,
                          acc[0], inl[0], res[0][0], res[0][1], reason[0], iters[0], acc[1], inl[1], res[1][0], res[1][1],
                          reason[1], iters[1], cand_dist, r0.rinl, r0.rex, r0.rrot, r0.rdist, r0.ransac, r0.rms, r0.spos, rerr[0].x(), rerr[0].y(),
-                         rerr[0].z(), perr[0].x(), perr[0].y(), perr[0].z());
+                         rerr[0].z(), perr[0].x(), perr[0].y(), perr[0].z(), qs.w(), qs.x(), qs.y(), qs.z(), psol.x(), psol.y(),
+                         psol.z(), qv.w(), qv.x(), qv.y(), qv.z(), pv.x(), pv.y(), pv.z());
         }
     }
     if (fcsv) std::fclose(fcsv);

@@ -1,0 +1,66 @@
+== all
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +5.6 s (health 1), local error nan m / nan deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 60, p90 3.261 m / 8.73 deg
+anchors 1, wrong anchors 0; covered 0.93 of the time after the gap
+revisit pairs 13: translation p50/p90 3.008/3.278 m, rotation p50/p90 9.41/9.72 deg; run without the gap, 13 pairs: 0.184/0.248 m, 1.79/2.12 deg
+stitched ATE 1.017 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=3.261 dev_deg_p90=8.73 anchors=1 wrong_anchors=0 first_anchor_s=5.6 reanchors=0 jump_m_p90=nan jump_deg_p90=nan jump_max=nan big_jumps=0 covered=0.93 ate_s1=0.029 ate_stitched=1.017 ate_control=0.092 rev_n=13 rev_t50=3.008 rev_t90=3.278 rev_r90=9.72 revc_n=13 revc_t50=0.184 revc_t90=0.248 revc_r90=2.12
+== trusted
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +38.2 s (trusted), local error 0.103 m / 0.76 deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 57, p90 0.401 m / 0.86 deg
+anchors 1, wrong anchors 0; covered 0.53 of the time after the gap
+revisit pairs 12: translation p50/p90 0.394/0.409 m, rotation p50/p90 0.88/1.10 deg; run without the gap, 12 pairs: 0.202/0.248 m, 1.82/2.12 deg
+stitched ATE 0.129 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=0.401 dev_deg_p90=0.86 anchors=1 wrong_anchors=0 first_anchor_s=38.2 reanchors=0 jump_m_p90=nan jump_deg_p90=nan jump_max=nan big_jumps=0 covered=0.53 ate_s1=0.029 ate_stitched=0.129 ate_control=0.092 rev_n=12 rev_t50=0.394 rev_t90=0.409 rev_r90=1.10 revc_n=12 revc_t50=0.202 revc_t90=0.248 revc_r90=2.12
+== all_inl50
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +38.6 s (trusted), local error 0.091 m / 0.60 deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 31, p90 0.412 m / 0.70 deg
+anchors 1, wrong anchors 0; covered 0.53 of the time after the gap
+revisit pairs 12: translation p50/p90 0.402/0.418 m, rotation p50/p90 0.72/1.26 deg; run without the gap, 12 pairs: 0.202/0.248 m, 1.82/2.12 deg
+stitched ATE 0.131 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=0.412 dev_deg_p90=0.70 anchors=1 wrong_anchors=0 first_anchor_s=38.6 reanchors=0 jump_m_p90=nan jump_deg_p90=nan jump_max=nan big_jumps=0 covered=0.53 ate_s1=0.029 ate_stitched=0.131 ate_control=0.092 rev_n=12 rev_t50=0.402 rev_t90=0.418 rev_r90=1.26 revc_n=12 revc_t50=0.202 revc_t90=0.248 revc_r90=2.12
+== trusted_inl50
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +38.6 s (trusted), local error 0.091 m / 0.60 deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 31, p90 0.412 m / 0.70 deg
+anchors 1, wrong anchors 0; covered 0.53 of the time after the gap
+revisit pairs 12: translation p50/p90 0.402/0.418 m, rotation p50/p90 0.72/1.26 deg; run without the gap, 12 pairs: 0.202/0.248 m, 1.82/2.12 deg
+stitched ATE 0.131 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=0.412 dev_deg_p90=0.70 anchors=1 wrong_anchors=0 first_anchor_s=38.6 reanchors=0 jump_m_p90=nan jump_deg_p90=nan jump_max=nan big_jumps=0 covered=0.53 ate_s1=0.029 ate_stitched=0.131 ate_control=0.092 rev_n=12 rev_t50=0.402 rev_t90=0.418 rev_r90=1.26 revc_n=12 revc_t50=0.202 revc_t90=0.248 revc_r90=2.12
+== all_track
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +5.6 s (health 1), local error nan m / nan deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 60, p90 3.261 m / 8.73 deg
+anchors 1, wrong anchors 0; covered 0.93 of the time after the gap
+revisit pairs 13: translation p50/p90 0.039/0.373 m, rotation p50/p90 1.13/2.03 deg; run without the gap, 13 pairs: 0.184/0.248 m, 1.79/2.12 deg
+stitched ATE 0.786 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+re-anchors 51: jump of the corrected pose p90 0.084 m / 0.32 deg, max 2.022 m, over 0.5 m / 5 deg 1
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=3.261 dev_deg_p90=8.73 anchors=1 wrong_anchors=0 first_anchor_s=5.6 reanchors=51 jump_m_p90=0.084 jump_deg_p90=0.32 jump_max=2.022 big_jumps=1 covered=0.93 ate_s1=0.029 ate_stitched=0.786 ate_control=0.092 rev_n=13 rev_t50=0.039 rev_t90=0.373 rev_r90=2.03 revc_n=13 revc_t50=0.184 revc_t90=0.248 revc_r90=2.12
+== all_inl50_track
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +38.6 s (trusted), local error 0.091 m / 0.60 deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 31, p90 0.412 m / 0.70 deg
+anchors 1, wrong anchors 0; covered 0.53 of the time after the gap
+revisit pairs 12: translation p50/p90 0.027/0.330 m, rotation p50/p90 1.08/1.77 deg; run without the gap, 12 pairs: 0.202/0.248 m, 1.82/2.12 deg
+stitched ATE 0.091 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+re-anchors 29: jump of the corrected pose p90 0.059 m / 0.24 deg, max 0.322 m, over 0.5 m / 5 deg 0
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=0.412 dev_deg_p90=0.70 anchors=1 wrong_anchors=0 first_anchor_s=38.6 reanchors=29 jump_m_p90=0.059 jump_deg_p90=0.24 jump_max=0.322 big_jumps=0 covered=0.53 ate_s1=0.029 ate_stitched=0.091 ate_control=0.092 rev_n=12 rev_t50=0.027 rev_t90=0.330 rev_r90=1.77 revc_n=12 revc_t50=0.202 revc_t90=0.248 revc_r90=2.12
+== trusted_inl50_track
+segment 1: +0.0..+81.9 s, 804 poses, own ATE 0.163 m, to the end; anchor at +38.6 s (trusted), local error 0.091 m / 0.60 deg
+gap failure 1403636928.652, s1 629 poses ATE 0.029 m; 1 segment(s) after the gap
+queries 399 (overlap 63), accepted 67, judged 46, over 0.3 m / 5 deg 0, gross (1 m / 20 deg) 0 (vs local truth)
+later accepts vs the anchor transform: 31, p90 0.412 m / 0.70 deg
+anchors 1, wrong anchors 0; covered 0.53 of the time after the gap
+revisit pairs 12: translation p50/p90 0.027/0.330 m, rotation p50/p90 1.08/1.77 deg; run without the gap, 12 pairs: 0.202/0.248 m, 1.82/2.12 deg
+stitched ATE 0.091 m (s1 + anchored segments, one SE3 alignment); run without the gap 0.092 m
+re-anchors 29: jump of the corrected pose p90 0.059 m / 0.24 deg, max 0.322 m, over 0.5 m / 5 deg 0
+SUMMARY status=ok segs=1 queries=399 overlap=63 acc=67 judged=46 wrong=0 gross=0 dev_m_p90=0.412 dev_deg_p90=0.70 anchors=1 wrong_anchors=0 first_anchor_s=38.6 reanchors=29 jump_m_p90=0.059 jump_deg_p90=0.24 jump_max=0.322 big_jumps=0 covered=0.53 ate_s1=0.029 ate_stitched=0.091 ate_control=0.092 rev_n=12 rev_t50=0.027 rev_t90=0.330 rev_r90=1.77 revc_n=12 revc_t50=0.202 revc_t90=0.248 revc_r90=2.12
