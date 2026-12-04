@@ -1,5 +1,5 @@
 # core library: no Eigen/Ceres/OpenCV, no exceptions/RTTI (dev_plan 1.2)
-set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp src/imu.cpp src/camera.cpp src/frontend.cpp src/sparse_align.cpp src/pose_only.cpp src/triangulate.cpp src/ransac2pt.cpp src/tsdf.cpp src/esdf2d.cpp)
+set(VIO_CORE_SRC src/arena.cpp src/opcount.cpp src/ba.cpp src/imu.cpp src/camera.cpp src/frontend.cpp src/sparse_align.cpp src/pose_only.cpp src/triangulate.cpp src/ransac2pt.cpp src/tsdf.cpp src/esdf2d.cpp src/pnp.cpp)
 set(VIO_CORE_FLAGS -fno-exceptions -fno-rtti -Wall -Wextra)
 
 add_library(vio_core STATIC ${VIO_CORE_SRC})
@@ -67,3 +67,11 @@ add_test(NAME test_mapping COMMAND test_mapping)
 add_executable(test_mapping_opcount tests/test_mapping.cpp)
 target_link_libraries(test_mapping_opcount vio_core_opcount)
 add_test(NAME test_mapping_opcount COMMAND test_mapping_opcount)
+
+add_executable(test_pnp tests/test_pnp.cpp)
+target_link_libraries(test_pnp vio_core)
+add_test(NAME test_pnp COMMAND test_pnp)
+
+add_executable(test_pnp_opcount tests/test_pnp.cpp)
+target_link_libraries(test_pnp_opcount vio_core_opcount)
+add_test(NAME test_pnp_opcount COMMAND test_pnp_opcount)

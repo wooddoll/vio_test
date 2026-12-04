@@ -183,6 +183,10 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
   - kidnapped 시나리오: 시퀀스 중간에 영상과 IMU를 몇 초 잘라 내고, 복귀까지 걸린 시간과 정확도를 잰다.
 - **baseline (블랙박스):** VINS-Fusion `loop_fusion`(FAST + BRIEF + DBoW2, pose graph). E0에서는 끄고 돌렸으므로 켠 조건을 추가한다. ORB-SLAM3(GPL)의 multi-map 재위치 추정도 참고 대상이다.
 - **dev_plan 연결:** dev_plan E7(재위치 추정과 루프 클로저)로 올림(2026-12-03). 아래 baseline 실행은 E7 착수 전에 해 둔다.
+- **진행 (2026-12-04): 기하 검증 코어 구현, 합성 검증** → [reports/E7.md](reports/E7.md)
+  - `vio_p3p`(Lambda Twist, float32), `vio_pnp_ransac`(4점 샘플, MSAC, 경쟁 가설 탐색, pose-only 다듬기, 수락 판정).
+  - 합성: 외곽점 50%까지 50/50 성공. 잘못된 지도 600회와 반복 구조 50% 50회에서 오수락 0. 시도당 mul 약 1.4 M.
+  - 다음: 중력 고정 2점 절대 자세(4-DoF), descriptor 매칭과 키프레임 지도, OpenLORIS 다중 세션 벤치.
 - **추가 ablation 후보:** orientation histogram 사전 필터(considerations 6: RANSAC 반복 수, 성공률, 오검출률), 경량 전역 기술자로 1차 Top-K(저해상도 썸네일 SAD 또는 KF ORB 비트 다수결 32 B/KF, 7.3) vs BoW.
 
 ### 병행 트랙: 로컬 매핑 (3D Projective TSDF → 2D z-band ESDF)

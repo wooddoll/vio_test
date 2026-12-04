@@ -45,6 +45,7 @@ inline cfloat vmax(cfloat a, cfloat b) { opc_other(); return cfloat(a.v > b.v ? 
 inline cfloat vselect(bool c, cfloat a, cfloat b) { opc_other(); return c ? a : b; }
 inline cfloat vatan2(cfloat y, cfloat x) { opc_other(); return cfloat(std::atan2(y.v, x.v)); }
 inline cfloat vexp(cfloat a) { opc_other(); return cfloat(std::exp(a.v)); }
+inline cfloat vcbrt(cfloat a) { opc_other(); return cfloat(std::cbrt(a.v)); }
 inline float to_f(cfloat a) { return a.v; }
 inline bool is_finite(cfloat a) { opc_other(); return std::isfinite(a.v); }
 using real = cfloat;
@@ -60,6 +61,7 @@ inline float vmax(float a, float b) { return a > b ? a : b; }
 inline float vselect(bool c, float a, float b) { return c ? a : b; }
 inline float vatan2(float y, float x) { return std::atan2(y, x); }
 inline float vexp(float a) { return std::exp(a); }
+inline float vcbrt(float a) { return std::cbrt(a); }
 inline float to_f(float a) { return a; }
 inline bool is_finite(float a) { return std::isfinite(a); }
 using real = float;
