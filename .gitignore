@@ -22,6 +22,8 @@
 /results/**/basalt_ate.txt
 /results/**/windows/
 /build/
+/build_dbg/
+/build_dbg2/
 __pycache__/
 /results/E2/opmodel/
 /results/**/prior.csv

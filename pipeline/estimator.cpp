@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 
 #include "geom.h"
@@ -56,6 +57,7 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     KfOptions ko = o.kf;
     ko.min_interval = o.kf_min_interval;
     km_ = KeyframeManager(ko);
+    if (const char *e = std::getenv("E8_VPIV")) o_.marg_vision_pivot = std::atof(e);  // experiments
     std::memcpy(T_bc_, T_bc, sizeof T_bc_);
     Tbc_ = pose_from_T(T_bc);
     Tcb_ = inverse(Tbc_);
@@ -76,6 +78,8 @@ void Estimator::reset(const char *why, double t)
     fail_times_.push_back(t);
     prob_strikes_ = jump_strikes_ = 0;
     last_out_t_ = -1.0;
+    starve_since_ = -1.0;
+    had_points_ = false;
     char buf[256];
     std::snprintf(buf, sizeof buf, "core backend: failure detected at %.6f (%s), reset\n", t, why);
     ev_.push_back(buf);
@@ -269,6 +273,19 @@ void fill_problem(BaProblem *P, int N, const std::vector<uint8_t> &host, const s
 }
 }  // namespace
 
+// debug lines per keyframe solve: E8_DEBUG=<s> for the first s after each initialization,
+// E8_DEBUG_AT=<t0>,<t1> for an absolute time range
+bool Estimator::debug_at(double t) const
+{
+    if (const char *e = std::getenv("E8_DEBUG"))
+        if (t - t_init_ < std::atof(e)) return true;
+    if (const char *e = std::getenv("E8_DEBUG_AT")) {
+        double a = 0, b = 0;
+        if (std::sscanf(e, "%lf,%lf", &a, &b) == 2 && t >= a && t <= b) return true;
+    }
+    return false;
+}
+
 bool Estimator::solve(EstFrameOut *out, bool init_ba)
 {
     const auto t0 = std::chrono::steady_clock::now();
@@ -283,6 +300,40 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
     opt.huber_delta = (float)(o_.huber_px / o_.kf.focal);
     opt.fixed_kf = 0;
     opt.free_gauge = have_prior_ ? o_.free_gauge : 0;
+    if (debug_at(km_.window().back().t)) {  // residuals before the solve, per keyframe
+        const auto &W0 = km_.window();
+        const auto &L0 = km_.landmarks();
+        std::string line = "estimator dbg pre:";
+        for (int k = 0; k < N; k++) {
+            int n = 0, bad = 0, badnew = 0;
+            double sum = 0;
+            for (const auto &o : W0[k].obs) {
+                auto it = L0.find(o.id);
+                if (it == L0.end()) continue;
+                float x, y;
+                double e = 1e3;
+                if (project_norm(W0[k].T_wc, it->second.X, &x, &y)) e = o_.kf.focal * std::hypot(x - o.x, y - o.y);
+                n++, sum += std::min(e, 1e3);
+                if (e > 10) bad++, badnew += it->second.last_kf == W0.back().index;
+            }
+            char b[64];
+            std::snprintf(b, sizeof b, " k%d %d/%d/%d %.0f", k, n, bad, badnew, sum);
+            line += b;
+        }
+        {  // cost split at the initial state (zero iterations on a copy)
+            BaState tmp = bs_;
+            BaOptions o0 = opt;
+            o0.max_iterations = 0;
+            VioArena a0;
+            vio_arena_init(&a0, mem_.data(), mem_.size());
+            BaReport r0;
+            const int s0 = ba_solve(&P, &tmp, &a0, &o0, &r0);
+            char b[160];
+            std::snprintf(b, sizeof b, " | initial st %d sse %.1f imu %.1f prior %.1f", s0, r0.final_sse, r0.final_imu_sse, r0.final_prior_sse);
+            line += b;
+        }
+        ev_.push_back(line + "\n");
+    }
     VioArena arena;
     vio_arena_init(&arena, mem_.data(), mem_.size());
     BaReport rep;
@@ -346,7 +397,7 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
     }
     if (repre && !preint_window()) return false;
     out->t_ba_ms = ms_since(t0);
-    if (std::getenv("E8_DEBUG") && W.back().t - t_init_ < std::atof(std::getenv("E8_DEBUG"))) {
+    if (debug_at(W.back().t)) {
         char buf[300];
         const KfState &k = ks_.back();
         std::snprintf(buf, sizeof buf,
@@ -375,6 +426,7 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
     ba_marg_default_options(&mo);
     mo.sqrt = o_.marg_sqrt;
     mo.gauge_project = o_.gauge_project;
+    mo.vision_pivot = (float)o_.marg_vision_pivot;
     static BaPrior outp;  // large; single-threaded runner
     BaMargReport mr;
     VioArena arena;
@@ -391,7 +443,39 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
             ba_marginalize(&P, &bs_, &opt, 0, &m2, &outp, &arena, &mr);
         }
     }
+    // the remainder c0 is a sum of squares: clearly negative means the factorization broke down
+    // (float32 vision pivots near the drop threshold blow up r, whose gradient then drags the
+    // window, reports/E8.md M5). Retry with a stricter pivot, then the information form.
+    auto broken = [&]() {
+        if (mr.status != 0 || !outp.has_sqrt) return false;
+        double rr = 0;
+        for (int i = 0; i < outp.dim; i++) rr += (double)outp.r[i] * outp.r[i];
+        return outp.c0 < -std::max(10.0, 0.01 * rr);
+    };
+    if (broken()) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "estimator: marginalization remainder %.1f < 0 at %.6f, retry\n", outp.c0, km_.window().back().t);
+        ev_.push_back(buf);
+        n_marg_retry_++;
+        BaMargOptions m2 = mo;
+        m2.vision_pivot = mo.vision_pivot * 100.0f;
+        ba_marginalize(&P, &bs_, &opt, 0, &m2, &outp, &arena, &mr);
+        if (broken() || mr.status != 0) {
+            m2 = mo;
+            m2.sqrt = 0;
+            m2.clean = 2;
+            ba_marginalize(&P, &bs_, &opt, 0, &m2, &outp, &arena, &mr);
+        }
+    }
     bool ok = mr.status == 0;
+    if (debug_at(km_.window().back().t)) {
+        double rr = 0;
+        for (int i = 0; i < outp.dim; i++) rr += (double)outp.r[i] * outp.r[i];
+        char b[200];
+        std::snprintf(b, sizeof b, "estimator dbg marg: st %d dim %d rank %d reg %d vrows %d |r|^2 %.1f c %.1f c0 %.1f\n", mr.status, mr.dim,
+                      mr.rank, mr.regularized, mr.vision_rows, rr, outp.c, outp.c0);
+        ev_.push_back(b);
+    }
     if (ok) {
         for (int i = 0; i < outp.num_kf; i++) outp.kf[i]--;
         const auto &W = km_.window();
@@ -589,6 +673,21 @@ bool Estimator::try_init(double t)
 bool Estimator::health_check(double t, EstFrameOut *out)
 {
     const bool probation = t - t_init_ < o_.probation_s;
+    // landmark starvation: a full window solving on few points is IMU-only in effect, and once
+    // the window is off the remaining landmarks fail the 3 px test, so it does not recover
+    if (out->is_kf && o_.starve_points > 0 && (int)km_.window().size() >= o_.kf.window) {
+        // counted only once the window has had landmarks (a static start has none until the
+        // device moves) and while the image moves (still: nothing to triangulate, hold)
+        had_points_ |= out->ba_points >= o_.starve_points;
+        if (out->ba_points >= o_.starve_points || still_since_ >= 0 || !had_points_)
+            starve_since_ = -1.0;
+        else if (starve_since_ < 0)
+            starve_since_ = t;
+        else if (t - starve_since_ > o_.starve_s) {
+            std::snprintf(fail_why_, sizeof fail_why_, "landmark starvation (%d points for %.1f s)", out->ba_points, t - starve_since_);
+            return false;
+        }
+    }
     if (out->is_kf && !ks_.empty()) {
         const double sp = g3::norm(ks_.back().v);
         if (sp > o_.fail_speed) {

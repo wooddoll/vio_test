@@ -345,9 +345,10 @@ int main(int argc, char **argv)
     out.log("run_pipeline: %ld frames, %ld IMU samples (%.1f per frame), %ld output poses, max frame interval %.3f s, %ld gaps\n", n,
             n_imu, n ? double(n_imu) / n : 0.0, n_out, dt_max, n_gap);
     if (est)
-        out.log("run_pipeline vio: %d resets, %ld keyframes in VIO, mean BA %.2f ms, marginalization %.2f ms, frontend %.2f ms per frame\n",
+        out.log("run_pipeline vio: %d resets, %ld keyframes in VIO, mean BA %.2f ms, marginalization %.2f ms, frontend %.2f ms per frame, "
+                "%d marginalization retries\n",
                 est->n_resets(), n_kf_vio, n_kf_vio ? sum_ba_ms / n_kf_vio : 0.0, n_kf_vio ? sum_marg_ms / n_kf_vio : 0.0,
-                n ? sum_fe / n : 0.0);
+                n ? sum_fe / n : 0.0, est->n_marg_retries());
     if (icsv) {
         std::fclose(icsv);
         out.log("run_pipeline init: %ld keyframes, %ld attempts\n", n_kf, n_try);

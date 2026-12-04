@@ -54,7 +54,9 @@ struct EstimatorOptions {
     double huber_px = 1.5;
     int free_gauge = 2;
     int marg_sqrt = 1;
-    int gauge_project = 3;  // FEJ projection (reports/eval_rpe.md gauge study, 2026-12-04)
+    int gauge_project = 3;
+    double marg_vision_pivot = 1e-4;  // vision Cholesky pivots kept above this x diagonal (core default 1e-6 broke
+                                      // down in float32 on 2 of the M5 runs, reports/E8.md M5)  // FEJ projection (reports/eval_rpe.md gauge study, 2026-12-04)
     // per-frame pose-only tracking (M4): landmarks fixed, IMU propagation as the prior
     bool tracker = true;
     int tracker_min_points = 15;
@@ -70,6 +72,9 @@ struct EstimatorOptions {
     int jump_strikes = 3;
     int degraded_n = 3;             // failures within degraded_window s: degraded
     double max_frame_gap = 0.5;     // s between frames: sensor gap, reset
+    int starve_points = 30;         // full window solving on fewer BA points than this ...
+    double starve_s = 2.0;          // ... for longer than this while the image moves: failure (static starts
+                                    // have no points for up to 9 s; moving clean runs at most 0.6 s)
     double degraded_window = 30.0;
     // hard state limits (any time)
     double max_speed = 10.0;  // m/s
@@ -107,6 +112,7 @@ public:
     // event log lines (failure / init), drained by the runner
     std::vector<std::string> &events() { return ev_; }
     int n_resets() const { return n_resets_; }
+    int n_marg_retries() const { return n_marg_retry_; }
     // window keyframes (time, body pose) after the latest accepted initialization's BA
     const std::vector<std::pair<double, Pose>> &init_window() const { return init_win_; }
 
@@ -128,6 +134,7 @@ private:
     bool track_pose(const FrameObs &fo, double t, double R[9], double p[3], EstFrameOut *out);
     Pose body_of(int i) const;
     bool sane() const;
+    bool debug_at(double t) const;
 
     VioCamera cam_;
     double T_bc_[16];
@@ -146,6 +153,8 @@ private:
     double t_last_ = -1.0, t_init_ = 0.0;
     // health
     int prob_strikes_ = 0, jump_strikes_ = 0;
+    double starve_since_ = -1.0;
+    bool had_points_ = false;
     double last_out_t_ = -1.0, last_out_p_[3] = {0, 0, 0};
     std::vector<double> fail_times_;
     bool health_check(double t, EstFrameOut *out);
@@ -163,6 +172,7 @@ private:
     std::vector<unsigned char> mem_;
     std::vector<std::string> ev_;
     int n_resets_ = 0;
+    int n_marg_retry_ = 0;
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still
     std::unordered_map<int, std::pair<float, float>> prev_uv_;
