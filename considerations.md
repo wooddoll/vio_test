@@ -1,9 +1,9 @@
 # 개발 고려사항 (`considerations.md`)
 
-작성: 2026-12-03 (갱신: 2026-12-04, E3 5단계 완료 · 6단계 진행 중)
+작성: 2026-12-03 (갱신: 2026-12-04, E3 5단계·실패 감지 완료, E4 `track_bench`·E5·E7 2-point PnP 반영)
 
 이 저장소는 추후 이식 전에 사용할 **알고리즘 베이스라인 검증**이 목적이다.
-E2~E3(1~6단계)에서 확인된 사항과 코드 리뷰 개선점을 반영하고, **E3 6단계 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
+E2~E3(1~6단계), E4(`track_bench`), E5, E7에서 확인된 사항과 코드 리뷰 결과를 반영하고, **실패 없는 추적을 위한 4단계 방어 심층(Defense-in-Depth) 전략** 및 남은 알고리즘·예산 사항을 정리한다.
 
 ---
 
@@ -15,21 +15,20 @@ E2~E3(1~6단계)에서 확인된 사항과 코드 리뷰 개선점을 반영하�
 - **IMU preintegration & 공유 bias (확정):** 200 Hz 1 s 적분 자체는 float32/double 차가 작고, 실데이터에서도 KF별 bias는 V1_03/V2_03에서 발산해 **윈도우 공유 bias(`imu_shared_bias`)**로 확정했다.
 - **float32 Square-root(QR) prior 전환 (완료):** 실데이터에서 정보 형태 raw prior는 부정치가 되어 발산(`MH_01` 57 s)했고, 오프라인 double 기준선으로 prior 정밀도가 주원인임을 확인했다. 순수 float32 **Square-root(QR) prior**(`BaMargOptions.sqrt`, 소거 1.09 M/회 = 고유값 정리 18.7 M의 1/17)로 전환해 PSD를 구조적으로 보장했고, NaN marginalization 버그(`gauge_project` 잔여 `~1e-20` 열의 Householder 제곱합 언더플로 → `beta = inf`) 수정 후 혼돈 시퀀스 발산 **0/24**를 달성했다.
 - **`ba_prior_bias_walk` 수치 안정화 (완료):** 정보 형태는 $S(I + S H_{bb} S)^{-1}S$, sqrt 형태는 선두 6행 QR 소거로 구현 완료.
-- **코드 리뷰 개선 필요 사항 (이식·안정성):**
-  1. **`ba_prior_finite`의 `-ffast-math` 무력화 위험:** 현재 `x - x == 0.0f` 패턴으로 NaN/inf를 검사한다. 타깃 DSP 빌드(`-ffast-math` 활성화)에서는 컴파일러가 `x - x`를 상수 `0.0f`로 최적화해 검사가 항상 통과될 수 있다. **`uint32_t` 비트 복사 후 지수부 검사(`(bits & 0x7F800000u) != 0x7F800000u`)**로 교체해야 한다.
-  2. **`qr_columns`의 `k == 1` 분기 및 임계값:** `k > 1`일 때만 `n2 <= 1e-30f`를 걸러내고 있어, `k == 1`(비영 원소가 1개인 열)에 `~1e-20` 잔여가 남아 있으면 그대로 피벗 행으로 채택된다. `k == 1`에도 동일한 하한(`|a| <= 1e-15f`)을 적용하는 것이 일관된다.
-  3. **메모리 낭비 정리 (`BaPrior` 크기 · `ba_marginalize` arena · 스택):**
-     - `ba_marginalize` 진입 시 `mo->sqrt == 1`이면 `Hf`, `Vm`을 전혀 쓰지 않는데도 먼저 arena에서 `2 × nv²` float(**약 88 KB**)를 할당한 뒤 `marg_sqrt`로 들어간다. 정보 형태 분기에서만 할당하도록 분리하면 즉시 ~88 KB 절감된다.
-     - `BaPrior`가 `H[150×150]`(90 KB)와 `R[150×150]`(90 KB)을 **이중 보관**해 `sizeof(BaPrior) ≈ 185 KB`에 달한다. DSP 이식 시에는 공유 bias 상한(`dim ≤ 96`) 분리 및 `R`만 보관(`ba_solve` 시작 시 arena 스크래치에 `H = R^T R` 1회 생성)하는 구조를 검토한다.
-     - `ba_prior_bias_walk`(sqrt 분기)의 로컬 배열 `B[12 × 157]`(**~7.5 KB**)은 DSP 스택 부담이 크므로 arena로 옮기는 것이 안전하다.
+- **코드 리뷰 개선 사항 처리 현황 (`96b4545`):**
+  1. **`ba_prior_finite` `-ffast-math` 대응 (완료):** `uint32_t` 비트 복사 후 지수부 검사(`(bits & 0x7F800000u) != 0x7F800000u`)로 교체 완료.
+  2. **`qr_columns` `k == 1` 하한 가드 (완료):** `k == 1`에도 `|a| <= 1e-15f` 하한을 적용해 잔여 `~1e-20` 피벗 채택 차단.
+  3. **메모리 낭비 정리:**
+     - `ba_marginalize` sqrt 분기의 미사용 `Hf`/`Vm` 할당(**~88 KB**) 제거 및 `ba_prior_bias_walk` 로컬 배열(**~7.5 KB**) arena 스크래치 이전 **완료**.
+     - *(E6/이식 시 검토 남음)* `BaPrior`가 `H[150×150]`(90 KB)와 `R[150×150]`(90 KB)을 **이중 보관**해 `sizeof(BaPrior) ≈ 185 KB`에 달한다. 공유 bias 상한(`dim ≤ 96`) 분리 및 `R`만 보관(`ba_solve` 시작 시 arena 스크래치에 `H = R^T R` 1회 생성)하는 구조는 E6 메모리 예산 정리 시 반영한다.
 
 ## 3. 원점 시프트 · Gauge · 윈도우 소거 · 초기화 안정성 (E3)
 - **평행이동 원점 시프트 & prior 정합 (완료):** `to_local` 평행이동 전용화 및 pose 블록 Jacobian 정합 완료.
 - **4-DoF Gauge + Gauge 투영 (확정):** 6-DoF 고정은 roll/pitch 과구속으로 V1_02 격차와 발산을 유발했다. **4-DoF gauge(`free_gauge = 2`) + 소거 전 stacked rows gauge 투영(`gauge_project = 1`) + prior 상수 버림**을 권장 구성으로 확정했다.
-  - **개선점 1 (`ba_estimate_ops` 정합):** 현재 `ba_estimate_ops`가 `free_gauge = 1, 2`를 무시하고 고정 KF 6개 변수를 뺀 `nv`로 계산한다. `max_ops` 예산 제어를 4-DoF gauge와 함께 쓰려면 `ba_estimate_ops`에 `free_gauge`를 반영해야 한다.
-  - **개선점 2 (초기화 직후 격차 & 공유 bias 조기 잠김):** 권장 구성의 남은 격차(V2_02 초반 20 s 오차, MH_01 +12%, V1_03 +17%) 중 V2_02는 초기화 직후 구간에 몰려 있고 조기 종료(`ftol`/`model_stop`)는 원인이 아님이 확인됐다. 초기화 직후 불량한 `ba` 추정치가 작은 공유 bias random walk(`~7e-5`)에 의해 일찍 잠기는지 확인하고, **초기화 후 첫 2~5 s 동안 bias random walk 완화(또는 초기 bias prior 완화)**를 검토한다. 또한 `marg_sqrt`의 vision Cholesky(`vision_pivot = 1e-6`)가 초기화 직후 약한 스케일 방향을 과도하게 자르는지도 함께 확인한다.
+  - **`ba_estimate_ops` `free_gauge` 정합 (완료, `96b4545`):** 330/336 케이스에서 정확 일치 확인.
+  - **초기화 직후 격차 & 공유 bias 조기 잠김 (조사 남음):** 권장 구성의 남은 격차(V2_02 초반 20 s 오차, MH_01 +12%, V1_03 +17%) 중 V2_02는 초기화 직후 구간에 몰려 있고 조기 종료(`ftol`/`model_stop`)는 원인이 아님이 확인됐다. 초기화 직후 불량한 `ba` 추정치가 작은 공유 bias random walk(`~7e-5`)에 의해 일찍 잠기는지 확인하고, **초기화 후 첫 2~5 s 동안 bias random walk 완화(또는 초기 bias prior 완화)**를 검토한다. 또한 `marg_sqrt`의 vision Cholesky(`vision_pivot = 1e-6`)가 초기화 직후 약한 스케일 방향을 과도하게 자르는지도 함께 확인한다.
 - **소거 KF의 host 점 처리 정책 (확정):** 합성 시뮬레이션과 달리 실데이터(EuRoC)에서는 host 점 버림이 크게 나빠(`MH_02 +71%`, `MH_04 +181%`) **VINS식 재기준화**로 확정했다.
-- **초기화 품질 판정 + 재초기화 (1순위 과제):** 권장 구성의 잔여 발산은 모두 불량 VINS 초기화(첫 solve cost 4천~19.7만) 직후 발생했다. 백엔드 비용 절감보다 **초기 solve cost · IMU 잔차 · 특징점 붕괴 기반의 불량 초기화 감지 및 재초기화**를 먼저 검증한다.
+- **런타임 실패 감지 + 재초기화 (`9cfaf40`, 1차 완료):** 첫 solve cost > 5000(5회 연속), solve 실패, `|v| > 4 m/s`, 위치 점프 5 m/s(3회 연속) 감지로 오프라인 **53/54 감지 · 오탐 0/460**, 혼돈 시퀀스 **3/3 복구**를 확인했다. 향후 E4/E7 통합 시 **E7 중력 정렬 2-point 재위치추정을 재초기화보다 우선 시도**하고, 격렬한 모션 중 재초기화 보류 및 첫 solve cost 검증 게이트를 결합한다.
 
 ## 4. 축소 시스템 구조와 남은 병목 (E3 6단계)
 - **안정성 최우선 채택 원칙:** 혼돈 시퀀스(MH_05, V2_01~03) 반복 실행에서 발산률이 기준 구성 이하일 때만 비용 절감 옵션을 채택한다.
@@ -40,8 +39,35 @@ E2~E3(1~6단계)에서 확인된 사항과 코드 리뷰 개선점을 반영하�
   - **초기화 판정 이후 `reuse_linearization` 재판정:** 최악 solve −16~18% 이득을 안정성 훼손 없이 가져올 수 있는지 확인한다.
 
 ## 5. 매 frame 경로 + 키프레임 분리 (E4)
+
+### 5.1 실패 없는 추적을 위한 4단계 방어 심층(Defense-in-Depth) 전략 (기본 정책)
+
+실사용 환경에서는 최소 연산보다 **추적이 끊기지 않고 침묵 실패(silent failure)가 발생하지 않는 신뢰성**을 최우선으로 둔다. 정상 구간에서는 가볍고 견고하게 동작하되, 위험 신호가 감지될 때만 상위 방어층을 조건부로 가동한다.
+
+1. **1단계 — 손실 예방 (Prevent Loss, 매 프레임 상시):**
+   - **전처리:** `HISTLAG_S4E` (+ 급변 조명/AE 점프 시 히스토그램 평균 기반 LUT 리셋).
+   - **자이로 예측 + 피라미드 2~3단 유지:** `track_bench`(`2bb76aa`)에서 `1단 + gyro + 2-point`가 어려운 구간에서 3단과 동등했으나, 안전 최우선 정책에서는 **자이로 예측을 피라미드 축소(1단)가 아니라 빠른 수렴과 급회전·IMU 스파이크·모션 블러 대비 안전망(L2~L3 유지)**으로 사용한다.
+   - **FB 제거 → 2-point RANSAC + pose-only Huber (`track_bench` 실증 완료):** FB(1 px)는 매 프레임 정상 트랙의 8.6%를 버려 붕괴 프레임(트랙 < 50)을 시퀀스당 43.6회 유발했다. FB를 끄고 **자이로 보상 2-point RANSAC**만 쓰면 붕괴가 **20배 감소(43.6→2.2회)**, 트랙 길이 1.3~1.5배, `epi > 2 px` 3.7%→0.9%, LK 비용은 절반으로 줄어든다. 에피폴라선 방향 잔여 오매칭은 pose-only Huber + 2-pass outlier 제거로 차단한다.
+   - **패치 강건화:** IC-KLT 패치 Affine Warp(예측 포즈 기반 스케일·회전 보상) + 멀티레벨 검출(`pyr0` 우선 채움, 빈 셀만 `pyr1` 보충).
+2. **2단계 — 능동 유지 (Maintain, 조건부):**
+   - **상시 Lazy ROI 보충:** 키프레임을 기다리지 않고 추적 점 수가 안전선(예: 120~150개) 아래로 내려가면 매 프레임 빈 격자 셀 ROI에서만 즉시 FAST/GFTT 보충.
+   - **놓친 랜드마크 재투영 구출 (Active Rescue):** 직전 프레임에 놓친 3D 랜드마크를 예측 포즈로 재투영해 화면 내 10~30개만 국소 KLT 1~2회로 되살려 급회전·왕복 구간 장기 트랙을 보존한다.
+3. **3단계 — 단절 구간 버티기 & 이종 보완 (Coast-through / Redundancy, 비상 시):**
+   - **관성 버티기(Coast-through):** 일시적 시야 가림·암전·극심한 블러(0.5~2 s) 시 나쁜 영상 관측을 억지로 넣지 않고 IMU(+지상 로봇 휠 오도메트리) 적분으로 버티며 복귀 대기.
+   - **E5 Direct(`sparse_align`) 조건부 폴백:** 추적 점 < 50 또는 저텍스처(흰 벽·어두운 복도) 구간에서만 `sparse_align`(4×4 IC coarse-to-fine, affine 밝기 보정, 200점 기준 ~47 KB)으로 포즈를 유지한다. 정상 구간 연산 비용은 0이다.
+4. **4단계 — 다중 신호 Health Gate & 안전한 복구 (Fail-safe & Recovery):**
+   - **Health Gate:** `pose_only` 잔차·공분산, BA cost·수렴 여부, 속도/위치 점프(또는 휠 오도메트리 불일치), IMU bias 상한 클램프, `ba_prior_finite`로 이상 상태를 즉시 감지해 침묵 실패를 차단한다.
+   - **복구 우선순위:** 추적 실패 시 바로 재초기화하지 않고 **E7 중력 정렬 2-point 4-DoF PnP 재위치추정(`vio_pnp_ransac_up`, 오수락 0, ~0.3M ops)**을 먼저 시도해 기존 좌표계에 무점프 복귀한다.
+   - **게이트된 안전 재초기화:** 재위치추정이 불가할 때만 재초기화하되, 격렬한 모션 중에는 보류하고 첫 solve cost가 정상 기준을 통과할 때만 출력을 재개한다.
+
+- **비용/메모리 트레이드오프:** FB 제거(LK −50%)의 절감분이 2-point RANSAC(+80k ops)보다 훨씬 크므로, 2~3단 피라미드 + 2-point RANSAC 상시 가동은 기존 FB+3단 KLT 대비 **오히려 ~25~35% 저비용**이며, 최소 1단 구성 대비 1.3~1.5배 수준에 불과하다. E5 Direct(~47 KB)와 E7 2-point PnP(~0.3M ops)는 비상 시에만 실행되고 phase 시분할로 메모리를 공유하므로 평소 부담이 없다.
+- **단계별 도입 원칙 (오버엔지니어링 방지):**
+  - **1단계 (핵심 안전망):** 자이로 예측 + 2~3단 KLT + 2-point RANSAC(FB 제거) + 상시 Lazy ROI 보충 + Health Gate + E7 2-point 재위치추정을 먼저 통합해 EuRoC·UZH-FPV·OpenLORIS에서 ATE와 발산/실패 횟수를 검증한다.
+  - **2단계 (표적 보강):** 1단계 후 남는 실제 실패 구간(저텍스처, 급회전 복귀 등)을 분석해 Active Rescue와 E5 Direct 조건부 폴백을 순차 추가한다.
+
+### 5.2 세부 설계 및 ablation 항목
 - **왜곡 모델을 포함한 자이로 KLT 초기값:** 회전 homography `K·R·K⁻¹`은 정규화 평면 기준이다. 광각/어안 카메라(UZH-FPV KB4, EuRoC radtan)에서는 픽셀을 그대로 변환하면 가장자리 오차가 크므로, **`unproject → R 적용(깊이가 있으면 예측 pose 재투영) → project`(왜곡 포함)** 경로로 초기 위치를 예측해야 한다.
-- **KLT outlier 제거 비용 (Forward-Backward vs 자이로 보상 2-point RANSAC):** Forward-Backward KLT는 추적 비용과 이미지 접근량을 2배로 늘린다. 자이로 회전 `R`을 알고 있을 때 회전 보상 기반 **2-point RANSAC(또는 pose-only 재투영 검정)**으로 FB 검증을 대체할 수 있는지 정확도·연산량·이미지 접근량 기준으로 비교한다.
+- **KLT outlier 제거 (`track_bench` `2bb76aa` 결과 반영):** 실데이터 벤치에서 **FB 제거 + 자이로 보상 2-point RANSAC**이 FB 대비 붕괴 20배 감소·LK 비용 절반을 달성했다. 남은 확인 항목은 VIO 전체 파이프라인 통합 시 ATE·발산률 비교와 에피폴라선 방향 잔여 오매칭의 pose-only 차단 여부다.
 - **Depth filter vs KLT 트랙 삼각측량:** E4는 매 프레임 KLT로 특징점을 추적한다. 별도 epipolar 패치 탐색을 수행하는 SVO식 depth filter가 **KLT 트랙 관측을 그대로 쓰는 경량 depth filter 또는 다중 뷰 삼각측량** 대비 정확도·수렴 속도·이미지 접근량에서 실제 이득이 있는지 비교한다. 어떤 방식을 쓰든 순수 회전·정지·저시차 구간에서는 seed 갱신을 보류해 깊이 오염을 막는다.
 - **전처리 2단계 (지연 LUT vs 패치 정규화) & 급변 조명 대응:** `X_clahe` 1단계 권고(1패스 지연 LUT, 4×4 subsample + EMA 0.5)를 기본선으로 두고, 2단계에서 패치 정규화(평균/affine)가 전역 LUT 패스를 대체할 수 있는지 확인한다. 아울러 조명 전환·AE 점프 시 지연 LUT가 깨지지 않도록 히스토그램 평균 급변 기반 LUT 리셋 규칙을 검증한다.
 - **특징점 공간 분포 · 검출기(FAST vs GFTT) · 멀티레벨 검출/추적:** 키프레임 검출 시 격자 버킷팅과 최소 거리 마스크로 특징점 쏠림을 방지하고, FAST와 GFTT의 추적 길이·ATE 차이를 비교한다. 또한 `pyr0` 단독 검출 대비 **멀티레벨 검출(`pyr0` 우선 채움 + 빈 셀만 `pyr1`/`pyr2` 보충)**을 ablation으로 검토한다. 특징점에 `level`을 저장해 KLT 종료 레벨(`L_max → level`), depth filter 분산($\times 4^l$), BA/pose-only 가중치($\times 2^{-l}$)에 반영하면, 모션 블러(UZH-FPV)·저텍스처 구간 강건성과 `pyr0` 추적 비용 절감 효과를 함께 확인할 수 있다.
@@ -51,7 +77,8 @@ E2~E3(1~6단계)에서 확인된 사항과 코드 리뷰 개선점을 반영하�
 - **E4b Hybrid MSCKF + 소수 SLAM 랜드마크 (Google Tango / OC-MSCKF 참고):** E4b에서 MSCKF를 비교할 때 순수 MSCKF뿐만 아니라 장기 트랙 10~20개만 상태에 유지하는 **Hybrid MSCKF(MSCKF + SLAM features)**를 함께 평가한다. 특히 Square-root(QR) 형태와 OC/FEJ를 결합하면 정지·저속·왕복 구간 드리프트 억제와 float32 수치 안정성($\kappa^2 \to \kappa$)을 동시에 검증할 수 있다.
 
 ## 6. Relocalization / Loop Closure 설계 및 Orientation 필터링 (E7)
-- **Orientation histogram 사전 필터링:** binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 P3P/EPnP RANSAC 반복이 급증할 수 있다. 키프레임 특징점에 방향각(`uint8_t`, 1 B/점)을 함께 저장해 **orientation histogram(예: 30-bin, 상위 3개 bin 유지)**으로 사전 필터링했을 때의 **RANSAC 반복 수·재위치 성공률·오검출률** 차이를 ablation으로 확인한다. 효과가 확실하면 이식 대상 descriptor 추출기에도 방향각 출력을 요구사항으로 반영한다.
+- **중력 정렬 2-point 4-DoF PnP 기본 채택 (`70a1fd4`, `reports/E7.md`):** IMU 자세(중력 방향)가 있을 때는 Lambda Twist P3P(4점 샘플, 1.32M mul) 대신 **중력 고정 2-point 절대 자세(`vio_p2p_up` / `vio_pnp_ransac_up`)**를 기본으로 사용한다. RANSAC 연산 **1/8(168k mul)**, 외곽점 80%에서 성공률 **45/50**(P3P 31/50), 오차 1.9 mm(vs 4.5 mm), 오수락 **0**을 확인했다. 가설 생성 시 자세 오차 $2\sigma$ 완화 + 다듬기 후 IMU 중력 $2^\circ$ 초과 시 거부 규칙을 유지하며, 5.1절 4단계 추적 실패 복구 시 재초기화보다 우선 시도한다.
+- **Orientation histogram 사전 필터링:** binary descriptor(BRIEF/ORB, 32 B/점) 매칭 직후에는 outlier 비율이 높아 PnP RANSAC 반복이 급증할 수 있다. 키프레임 특징점에 방향각(`uint8_t`, 1 B/점)을 함께 저장해 **orientation histogram(예: 30-bin, 상위 3개 bin 유지)**으로 사전 필터링했을 때의 **RANSAC 반복 수·재위치 성공률·오검출률** 차이를 ablation으로 확인한다. 효과가 확실하면 이식 대상 descriptor 추출기에도 방향각 출력을 요구사항으로 반영한다.
 - **`odom` vs `map` 좌표계 분리 (Google Tango `START_OF_SERVICE` / `AREA_DESCRIPTION` 참고):** 재위치 추정이나 루프 클로저 발생 시 실시간 VIO 상태(`odom → base_link`)를 강제로 점프시키지 않고, 연속적인 로컬 궤적은 유지한 채 보정량만 별도 4-DoF 변환(`map → odom`)으로 출력한다(ROS2/Nav2 표준과 정합).
 - **ADF식 경량 multi-session 지도 직렬화:** 키프레임 원본 이미지는 버리고 `(pose, binary descriptor, 3D 점, 경량 전역 기술자/covisibility)`만 압축 직렬화해 다음 세션 재위치 추정에 재사용한다.
 

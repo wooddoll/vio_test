@@ -175,8 +175,12 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
 
 ## E4 frontend (dev_plan E4에 반영됨)
 
+- **추적 설계 원칙(2026-12-04, `considerations.md` 5.1절): 실패 없는 4단계 방어 심층(Defense-in-Depth) & 2단계 점진 도입**
+  - **안전 최우선 기본선:** 자이로 예측을 피라미드 1단 축소가 아니라 **2~3단 피라미드 유지 + 빠른 수렴/급회전 안전망**으로 활용하고, FB 제거 + 2-point RANSAC으로 기존 FB+3단 대비 비용을 오히려 ~25~35% 줄이면서 붕괴를 억제한다(1단 구성은 ablation 참고치로만 유지).
+  - **1단계(핵심 안전망 우선 통합):** 자이로 예측 + 2~3단 KLT + 2-point RANSAC(FB 끔) + 안전선(120~150점) 하회 시 상시 Lazy ROI 보충 + 다중 신호 Health Gate + 실패 시 **E7 중력 정렬 2-point 4-DoF PnP(`vio_pnp_ransac_up`) 우선 복구 → 불가 시 게이트된 안전 재초기화**.
+  - **2단계(잔여 실패 구간 표적 보강):** 1단계 실데이터 검증 후 남는 실패 사례(저텍스처·급회전 복귀 등)에 **놓친 랜드마크 재투영 구출(Active Rescue)**과 **E5 Direct(`sparse_align`) 조건부 폴백**(트랙 < 50일 때만, 평소 비용 0)을 추가한다.
 - [x] **(리뷰 1순위) `track_bench` 전체 실행**(2026-12-04, `reports/E4.md`): 피라미드 3단에서는 예측 방식의 차이가 없다. FB(1 px)는 매 프레임 트랙의 8.6%를 버려 붕괴 프레임(트랙 < 50) 43.6회/시퀀스. 2-point만(gyro, FB 끔)이면 붕괴 2.2회, 트랙 1.3~1.5배, epi > 2 px 3.7% → 0.9%, LK 비용 절반. gyro 예측은 피라미드를 1단으로 줄일 때 붕괴를 135 → 91(EuRoC), 33.5 → 12.5(UZH)로 줄인다
-  - [ ] VIO에 통합해 frontend 후보(2-point만 + gyro, 피라미드 3단 / 1단) vs FB의 ATE와 발산률 비교. 채택은 이 결과로
+  - [ ] VIO에 통합해 frontend 후보(2-point만 + gyro, 피라미드 2~3단 기본 vs 1단 비교) vs FB의 ATE와 발산률 비교. 채택은 이 결과로
   - [ ] 2-point만 쓸 때 남는 에피폴라선 방향 오매칭을 pose-only가 받는지 확인
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
   - [x] 회전 전용 예측 구현(`vio/frontend.h`, 왜곡 포함 unproject → R → project), 합성 검증(`reports/E4.md`). 실데이터 비교는 위 track_bench 전체 실행으로
