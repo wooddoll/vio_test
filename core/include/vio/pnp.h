@@ -69,6 +69,8 @@ typedef struct PnpReport {
     int hypotheses;      /* P3P solutions scored on all matches */
     int ransac_inliers;  /* support of the best RANSAC model */
     int rival_inliers;   /* support of the best distinct hypothesis (0 if none) */
+    int rival_exclusive; /* of those, matches that are not inliers of the best model */
+    float rival_rot_deg, rival_dist; /* rotation angle and centre distance of that rival to the best */
     int inliers;         /* final, after refine and re-marking */
     float rms_px;        /* pose-only RMS over the inliers (refine), else 0 */
     float sigma_rot_deg, sigma_pos; /* from the pose-only covariance (refine), else 0 */

@@ -733,9 +733,28 @@ int pnp_impl(int n, const float *fx, const float *fy, const float *fz, const flo
     if (best < 0) return done(-4);
     const Hyp &hb = list[best];
     r.ransac_inliers = hb.support;
+    int rk = -1;
     for (int k = 0; k < nl; k++)
-        if (k != best && distinct(list[k], hb, cos_rot, dist2) && list[k].support > r.rival_inliers)
+        if (k != best && distinct(list[k], hb, cos_rot, dist2) && list[k].support > r.rival_inliers) {
             r.rival_inliers = list[k].support;
+            rk = k;
+        }
+    if (rk >= 0) {  // diagnostics: how far the rival is, and how many of its inliers the best does not explain
+        const Hyp &hr = list[rk];
+        float tr = 0.0f;
+        for (int i = 0; i < 9; i++) tr += to_f(hr.R[i]) * to_f(hb.R[i]);
+        const float cs = fmaxf(-1.0f, fminf(1.0f, 0.5f * (tr - 1.0f)));
+        r.rival_rot_deg = acosf(cs) * 57.2957795f;
+        const float dx = hr.c[0] - hb.c[0], dy = hr.c[1] - hb.c[1], dz = hr.c[2] - hb.c[2];
+        r.rival_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        int ex = 0;
+        for (int i = 0; i < n; i++) {
+            const real eb = err2(d, i, hb.R, hb.t), er = err2(d, i, hr.R, hr.t);
+            const bool ib = to_f(eb) >= 0.0f && to_f(eb) < thr2h, ir = to_f(er) >= 0.0f && to_f(er) < thr2h;
+            ex += ir && !ib;
+        }
+        r.rival_exclusive = ex;
+    }
     real Rcw[9], tcw[3];
     memcpy(Rcw, hb.R, sizeof(Rcw));
     memcpy(tcw, hb.t, sizeof(tcw));
@@ -744,40 +763,57 @@ int pnp_impl(int n, const float *fx, const float *fy, const float *fz, const flo
     if (!mk && arena) mk = (unsigned char *)vio_arena_alloc(arena, (size_t)n, 16);
     int ninl = hb.support;
     bool refined = false, refine_failed = false;
-    if (o.refine && cam && u && v && arena && mk) {
+    // pose-only GN from (R, t) on its inliers (scored with thr2h), in place; returns the inliers
+    // at thr after the refine (marked in mark), or -1 if the refine failed, -2 out of memory
+    auto refine = [&](real *R, real *t, unsigned char *mark, PoReport *pr) -> int {
         float cst;
-        score(d, Rcw, tcw, thr2h, &cst, mk);
-        float *buf = (float *)vio_arena_alloc(arena, sizeof(float) * 5 * (size_t)hb.support + 64, 64);
-        unsigned char *pin = (unsigned char *)vio_arena_alloc(arena, (size_t)hb.support + 16, 16);
+        const int m = score(d, R, t, thr2h, &cst, mark);
+        const size_t mk1 = vio_arena_mark(arena);
+        float *buf = (float *)vio_arena_alloc(arena, sizeof(float) * 5 * (size_t)m + 64, 64);
+        unsigned char *pin = (unsigned char *)vio_arena_alloc(arena, (size_t)m + 16, 16);
         if (!buf || !pin) {
-            vio_arena_release(arena, mark0);
-            return done(-2);
+            vio_arena_release(arena, mk1);
+            return -2;
         }
-        const int m = hb.support;
         float *sX = buf, *sY = buf + m, *sZ = buf + 2 * m, *su = buf + 3 * m, *sv = buf + 4 * m;
         int k = 0;
         for (int i = 0; i < n; i++)
-            if (mk[i]) sX[k] = X[i], sY[k] = Y[i], sZ[k] = Z[i], su[k] = u[i], sv[k] = v[i], k++;
+            if (mark[i]) sX[k] = X[i], sY[k] = Y[i], sZ[k] = Z[i], su[k] = u[i], sv[k] = v[i], k++;
         float Rwb[9], pwb[3];
         for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) Rwb[3 * i + j] = to_f(Rcw[3 * j + i]);
+            for (int j = 0; j < 3; j++) Rwb[3 * i + j] = to_f(R[3 * j + i]);
         for (int i = 0; i < 3; i++)
-            pwb[i] = -(Rwb[3 * i] * to_f(tcw[0]) + Rwb[3 * i + 1] * to_f(tcw[1]) + Rwb[3 * i + 2] * to_f(tcw[2]));
+            pwb[i] = -(Rwb[3 * i] * to_f(t[0]) + Rwb[3 * i + 1] * to_f(t[1]) + Rwb[3 * i + 2] * to_f(t[2]));
         static const float I3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, Z3[3] = {0, 0, 0};
         PoOptions po;
         vio_po_default_options(&po);
+        const int st = vio_pose_only(cam, I3, Z3, k, sX, sY, sZ, su, sv, nullptr, Rwb, pwb, pin, arena, &po, pr);
+        vio_arena_release(arena, mk1);
+        if (st != 0) return -1;
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) R[3 * i + j] = real(Rwb[3 * j + i]);
+        for (int i = 0; i < 3; i++)
+            t[i] = -(R[3 * i] * real(pwb[0]) + R[3 * i + 1] * real(pwb[1]) + R[3 * i + 2] * real(pwb[2]));
+        return score(d, R, t, thr2, &cst, mark);
+    };
+    const bool can_refine = o.refine && cam && u && v && arena && mk;
+    if (can_refine) {
         PoReport pr;
-        const int st = vio_pose_only(cam, I3, Z3, k, sX, sY, sZ, su, sv, nullptr, Rwb, pwb, pin, arena, &po, &pr);
-        if (st == 0) {
+        const int nr = refine(Rcw, tcw, mk, &pr);
+        if (nr == -2) {
+            vio_arena_release(arena, mark0);
+            return done(-2);
+        }
+        if (nr >= 0) {
             refined = true;
-            for (int i = 0; i < 3; i++)
-                for (int j = 0; j < 3; j++) Rcw[3 * i + j] = real(Rwb[3 * j + i]);
-            for (int i = 0; i < 3; i++)
-                tcw[i] = -(Rcw[3 * i] * real(pwb[0]) + Rcw[3 * i + 1] * real(pwb[1]) + Rcw[3 * i + 2] * real(pwb[2]));
-            ninl = score(d, Rcw, tcw, thr2, &cst, mk);
+            ninl = nr;
             r.rms_px = pr.final_rms;
-            r.sigma_rot_deg = sqrtf(fmaxf(0.0f, pr.cov[0] + pr.cov[7] + pr.cov[14])) * 57.2957795f;
-            r.sigma_pos = sqrtf(fmaxf(0.0f, pr.cov[21] + pr.cov[28] + pr.cov[35]));
+            // a-posteriori variance factor: the GN covariance assumes 1 px noise (vio_pose_only
+            // sigma_px); real maps carry point errors, seen as a larger RMS, so the sigmas are
+            // scaled by max(1, rms) (EuRoC maps: 0.4 m wrong poses passed the 0.10 m gate unscaled)
+            const float vf = fmaxf(1.0f, pr.final_rms);
+            r.sigma_rot_deg = vf * sqrtf(fmaxf(0.0f, pr.cov[0] + pr.cov[7] + pr.cov[14])) * 57.2957795f;
+            r.sigma_pos = vf * sqrtf(fmaxf(0.0f, pr.cov[21] + pr.cov[28] + pr.cov[35]));
         } else {
             refine_failed = true;
         }
@@ -785,6 +821,29 @@ int pnp_impl(int n, const float *fx, const float *fy, const float *fz, const flo
         float cst;
         ninl = score(d, Rcw, tcw, thr2, &cst, mk);
     }
+    // the rival gets the same refine: hypotheses are scored with the widened threshold (gravity
+    // mode: ~8 px for 0.5 deg tilt sigma), where a pose 10 deg / 0.5 m off the best still explains
+    // the same matches; refined, such a rival falls onto the best pose (not distinct, no rival),
+    // while a real second structure keeps its own support at thr. Compared on final inliers.
+    bool rival_refined = false;
+    if (rk >= 0 && refined) {
+        unsigned char *mr = (unsigned char *)vio_arena_alloc(arena, (size_t)n, 16);
+        if (mr) {
+            Hyp h = list[rk];
+            PoReport pr;
+            const int nr = refine(h.R, h.t, mr, &pr);
+            if (nr >= 0) {
+                rival_refined = true;
+                Hyp b;
+                memcpy(b.R, Rcw, sizeof(b.R));
+                memcpy(b.t, tcw, sizeof(b.t));
+                centre_of(b);
+                centre_of(h);
+                r.rival_inliers = distinct(h, b, cos_rot, dist2) ? nr : 0;
+            }
+        }
+    }
+    const int rival_ref = rival_refined ? ninl : r.ransac_inliers;
     r.inliers = ninl;
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) R_wc[3 * i + j] = to_f(Rcw[3 * j + i]);
@@ -794,7 +853,7 @@ int pnp_impl(int n, const float *fx, const float *fy, const float *fz, const flo
         r.reject_reason = 1;
     else if ((float)ninl < o.min_ratio * n)
         r.reject_reason = 2;
-    else if ((float)r.rival_inliers * o.rival_ratio > (float)r.ransac_inliers)
+    else if ((float)r.rival_inliers * o.rival_ratio > (float)rival_ref)
         r.reject_reason = 3;
     else if (refine_failed)
         r.reject_reason = 4;

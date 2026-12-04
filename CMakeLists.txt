@@ -19,4 +19,5 @@ option(VIO_BUILD_FRONTEND "Build the E4 frontend and its tools (need OpenCV, Eig
 if(VIO_BUILD_FRONTEND)
   add_subdirectory(frontend)
   add_subdirectory(tools/e4)
+  add_subdirectory(tools/e7)
 endif()

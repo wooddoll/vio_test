@@ -126,7 +126,7 @@ bool gt_at(const std::vector<Pose> &g, double t, Pose *out)
     auto it = std::lower_bound(g.begin(), g.end(), t, [](const Pose &p, double x) { return p.t < x; });
     if (it == g.begin()) it++;
     const Pose &b = *it, &a = *(it - 1);
-    if (b.t - a.t > 0.05) return false;  // gap in the GT
+    if (b.t - a.t > 0.06) return false;  // gap in the GT (gt_openvins is 20 Hz: 0.0500001 s steps; was 0.05, which left only about 10% of the frames in the epi metrics)
     const double s = (t - a.t) / (b.t - a.t);
     out->t = t;
     out->p = a.p + s * (b.p - a.p);

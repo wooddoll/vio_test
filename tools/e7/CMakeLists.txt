@@ -1,0 +1,7 @@
+# E7 relocalization tools (OpenCV, Eigen allowed on the tool side)
+find_package(Eigen3 REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgcodecs features2d)
+add_executable(reloc_bench reloc_bench.cpp)
+target_include_directories(reloc_bench PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(reloc_bench vio_core Eigen3::Eigen ${OpenCV_LIBS})
+target_compile_options(reloc_bench PRIVATE -Wall -Wextra)
