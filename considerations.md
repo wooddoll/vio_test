@@ -1,32 +1,43 @@
 # 개발 고려사항 (`considerations.md`)
 
-작성: 2026-12-03 (E3 4단계 완료 후 갱신)
+작성: 2026-12-03 (갱신: 2026-12-04, E3 5단계 완료 · 6단계 진행 중)
 
 이 저장소는 추후 이식 전에 사용할 **알고리즘 베이스라인 검증**이 목적이다.
-E2~E3(1~4단계)에서 확인된 사항을 반영하고, **E3 5~6단계 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
+E2~E3(1~6단계)에서 확인된 사항과 코드 리뷰 개선점을 반영하고, **E3 6단계 ~ E7**에서 추가로 고려할 알고리즘·예산 사항을 정리한다.
 
 ---
 
 ## 1. E2 이후 남은 확인 항목 (E3 5~6단계 어댑터에서 검증)
-- **연속 프레임 warm start + `max_ops` 조기 종료 + 초기 radius 이어받기:** E2는 VINS warm start 덤프 기준이었다. E3 5단계 어댑터에서 core 자체 warm start로 연속 실행할 때 `max_ops` 조기 종료가 다음 프레임으로 오차를 누적시키는지(ATE 영향) 확인한다. 또한 `MH_02 #72`처럼 초기 radius `1e4`가 커서 초반 step이 연속 거부되는 경우를 줄이기 위해 이전 윈도우의 마지막 radius를 이어받는 방식도 함께 검증한다.
-- **Huber 최종 채택 여부:** E2에서 클램프 감소(주요 597→531, 비정상 2850→2153)는 확인했으나 vision-only라 ATE 이득은 미측정. E3 5단계 실데이터 궤적 기준으로 채택 여부를 확정한다.
-- **`reuse_linearization` 기본값 및 `#69` 예외:** 거부 step 선형화 재사용(`reuse_linearization`)은 E2에서 구현·검증 완료(평균 −16~20%, 최악 −27~34%, arena `27 → 80 KB`). 기본값 활성화 여부는 E6(통합 메모리 예산)에서 결정한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
+- **연속 프레임 warm start + `max_ops` 조기 종료 + 초기 radius 이어받기:** E2는 VINS warm start 덤프 기준이었다. E3 5단계에서 `BaReport.final_radius`가 추가되었으므로, core 자체 warm start 연속 실행 시 `max_ops` 조기 종료의 오차 누적 여부와 이전 윈도우 `final_radius` 이어받기 효과를 검증한다.
+- **`reuse_linearization` 보류 및 `#69` 예외:** 6단계 실데이터에서 최악 solve 연산 −16~18% 절감을 확인했으나, NaN 수정 후 재시험에서 극단적 불량 초기화(cost 19.7만) 직후 1/12 발산이 있어 **보류** 상태다. 초기화 품질 판정/재초기화 도입 후 재판정하고, VI 모드 arena 증가량과 함께 E6에서 최종 결정한다. `indoor_forward_7 #69`(하한 고정 56점)의 active set/LM 모델 불일치 원인은 별도 확인한다.
 
-## 2. float32 정밀도 취약 지점 (E3: IMU & Marginalization)
-- **IMU preintegration & bias random walk (해결):** 200 Hz 1 s 적분 자체는 float32/double 차가 작고(`dR 2.4e-7`, `dv 4.3e-6`, `dp 4e-7`), 데이터시트급 bias random walk(`gyr_w = 2e-6`)의 정보 폭발(`~1e12`)은 **윈도우 공유 bias(`imu_shared_bias`, `32570e2`)**로 해소했다. 실데이터의 온도 드리프트 대응 여부만 5단계에서 최종 확인한다.
-- **정보 형태 Marginalization prior의 $\kappa^2$ 정밀도 한계 (핵심 후속):** 4단계(`c77decb`)에서 대각 스케일링 Jacobi 고유값 정리는 비용만 45배(`18.6M` vs `0.43M`) 늘고 정확도 이득이 없어 기본 `raw`로 정리했다. 반면 정보 행렬 `H = J^T J`는 조건수가 제곱되어 가장 약한 방향(스케일/속도/ba, 정보 `~20`)이 `H` 원소(`~1e6`)의 float32 반올림 한계에 걸린다.
-  - **주의:** 타겟 DSP는 fp32 벡터 연산만 지원하므로(`dev_plan.md` 1.2절: hot path float32 전용) core 내부에서 double을 쓰는 방향은 채택하지 않는다. 또한 `ba_marginalize`의 Schur만 double로 계산하더라도 `BaPrior.H`를 float32로 저장하면 BA 내부 `b + H dx`에서 동일한 $\kappa^2$ 반올림 손실이 남는다.
-  - 따라서 double 구현은 **60 s 드리프트 중 float32 정보 형태 prior가 차지하는 오차 몫을 분리하는 오프라인 기준 해**로만 쓰고, 실제 오차가 유의미하다면 core 채택 후보는 **순수 float32 Square-root(QR) prior**(`R dx + r` 직접 유지, 조건수 $\kappa^2 \to \kappa$ 완화)로 전환한다.
-- **`ba_prior_bias_walk`의 `Q⁻¹` 스케일링 (해결):** `d301797`에서 $Q^{1/2}(I + Q^{1/2} H_{bb} Q^{1/2})^{-1} Q^{1/2}$ 형태로 변경해 VINS/데이터시트 잡음 모두 double 공분산 형태와 `1e-7` 이내로 일치함을 확인했다.
+## 2. float32 정밀도 · 수치 안정성 · 메모리 정리 (E3: IMU & Marginalization)
+- **IMU preintegration & 공유 bias (확정):** 200 Hz 1 s 적분 자체는 float32/double 차가 작고, 실데이터에서도 KF별 bias는 V1_03/V2_03에서 발산해 **윈도우 공유 bias(`imu_shared_bias`)**로 확정했다.
+- **float32 Square-root(QR) prior 전환 (완료):** 실데이터에서 정보 형태 raw prior는 부정치가 되어 발산(`MH_01` 57 s)했고, 오프라인 double 기준선으로 prior 정밀도가 주원인임을 확인했다. 순수 float32 **Square-root(QR) prior**(`BaMargOptions.sqrt`, 소거 1.09 M/회 = 고유값 정리 18.7 M의 1/17)로 전환해 PSD를 구조적으로 보장했고, NaN marginalization 버그(`gauge_project` 잔여 `~1e-20` 열의 Householder 제곱합 언더플로 → `beta = inf`) 수정 후 혼돈 시퀀스 발산 **0/24**를 달성했다.
+- **`ba_prior_bias_walk` 수치 안정화 (완료):** 정보 형태는 $S(I + S H_{bb} S)^{-1}S$, sqrt 형태는 선두 6행 QR 소거로 구현 완료.
+- **코드 리뷰 개선 필요 사항 (이식·안정성):**
+  1. **`ba_prior_finite`의 `-ffast-math` 무력화 위험:** 현재 `x - x == 0.0f` 패턴으로 NaN/inf를 검사한다. 타깃 DSP 빌드(`-ffast-math` 활성화)에서는 컴파일러가 `x - x`를 상수 `0.0f`로 최적화해 검사가 항상 통과될 수 있다. **`uint32_t` 비트 복사 후 지수부 검사(`(bits & 0x7F800000u) != 0x7F800000u`)**로 교체해야 한다.
+  2. **`qr_columns`의 `k == 1` 분기 및 임계값:** `k > 1`일 때만 `n2 <= 1e-30f`를 걸러내고 있어, `k == 1`(비영 원소가 1개인 열)에 `~1e-20` 잔여가 남아 있으면 그대로 피벗 행으로 채택된다. `k == 1`에도 동일한 하한(`|a| <= 1e-15f`)을 적용하는 것이 일관된다.
+  3. **메모리 낭비 정리 (`BaPrior` 크기 · `ba_marginalize` arena · 스택):**
+     - `ba_marginalize` 진입 시 `mo->sqrt == 1`이면 `Hf`, `Vm`을 전혀 쓰지 않는데도 먼저 arena에서 `2 × nv²` float(**약 88 KB**)를 할당한 뒤 `marg_sqrt`로 들어간다. 정보 형태 분기에서만 할당하도록 분리하면 즉시 ~88 KB 절감된다.
+     - `BaPrior`가 `H[150×150]`(90 KB)와 `R[150×150]`(90 KB)을 **이중 보관**해 `sizeof(BaPrior) ≈ 185 KB`에 달한다. DSP 이식 시에는 공유 bias 상한(`dim ≤ 96`) 분리 및 `R`만 보관(`ba_solve` 시작 시 arena 스크래치에 `H = R^T R` 1회 생성)하는 구조를 검토한다.
+     - `ba_prior_bias_walk`(sqrt 분기)의 로컬 배열 `B[12 × 157]`(**~7.5 KB**)은 DSP 스택 부담이 크므로 arena로 옮기는 것이 안전하다.
 
-## 3. 원점 시프트 · Gauge · 윈도우 소거 정책 (E3)
-- **평행이동 원점 시프트 & prior 정합 (완료):** `to_local` 평행이동 전용화(`0beab4c`)와 pose 블록 Jacobian `[I 0; [R c_f]× I]` 기반 prior 정합·단위 테스트(`c77decb`) 완료.
-- **4-DoF Gauge 전환 검토:** 현재는 가장 오래된 KF의 pose 6-DoF를 고정해 roll/pitch까지 과구속된다. 중력 방향이 IMU로 관측되므로 **yaw + 위치(4-DoF)만 고정**하는 방식과 5단계 실데이터에서 비교한다.
-- **소거 KF의 host 점 처리 정책:** 4단계 합성 시뮬레이션에서 소거된 KF에 host된 점을 marginalize 후 버리는 방식(이중 계산 제거)이 VINS식 재기준화 대비 60 s 위치 RMSE를 절반으로 줄였다(`1.19 → 0.62 m`, 데이터시트 `0.67 → 0.37 m`). 실데이터는 트랙 길이가 길어 오래된 KF에 host된 점이 많으므로, 5단계 어댑터에서 두 정책을 다시 비교해 확정한다.
+## 3. 원점 시프트 · Gauge · 윈도우 소거 · 초기화 안정성 (E3)
+- **평행이동 원점 시프트 & prior 정합 (완료):** `to_local` 평행이동 전용화 및 pose 블록 Jacobian 정합 완료.
+- **4-DoF Gauge + Gauge 투영 (확정):** 6-DoF 고정은 roll/pitch 과구속으로 V1_02 격차와 발산을 유발했다. **4-DoF gauge(`free_gauge = 2`) + 소거 전 stacked rows gauge 투영(`gauge_project = 1`) + prior 상수 버림**을 권장 구성으로 확정했다.
+  - **개선점 1 (`ba_estimate_ops` 정합):** 현재 `ba_estimate_ops`가 `free_gauge = 1, 2`를 무시하고 고정 KF 6개 변수를 뺀 `nv`로 계산한다. `max_ops` 예산 제어를 4-DoF gauge와 함께 쓰려면 `ba_estimate_ops`에 `free_gauge`를 반영해야 한다.
+  - **개선점 2 (초기화 직후 격차 & 공유 bias 조기 잠김):** 권장 구성의 남은 격차(V2_02 초반 20 s 오차, MH_01 +12%, V1_03 +17%) 중 V2_02는 초기화 직후 구간에 몰려 있고 조기 종료(`ftol`/`model_stop`)는 원인이 아님이 확인됐다. 초기화 직후 불량한 `ba` 추정치가 작은 공유 bias random walk(`~7e-5`)에 의해 일찍 잠기는지 확인하고, **초기화 후 첫 2~5 s 동안 bias random walk 완화(또는 초기 bias prior 완화)**를 검토한다. 또한 `marg_sqrt`의 vision Cholesky(`vision_pivot = 1e-6`)가 초기화 직후 약한 스케일 방향을 과도하게 자르는지도 함께 확인한다.
+- **소거 KF의 host 점 처리 정책 (확정):** 합성 시뮬레이션과 달리 실데이터(EuRoC)에서는 host 점 버림이 크게 나빠(`MH_02 +71%`, `MH_04 +181%`) **VINS식 재기준화**로 확정했다.
+- **초기화 품질 판정 + 재초기화 (1순위 과제):** 권장 구성의 잔여 발산은 모두 불량 VINS 초기화(첫 solve cost 4천~19.7만) 직후 발생했다. 백엔드 비용 절감보다 **초기 solve cost · IMU 잔차 · 특징점 붕괴 기반의 불량 초기화 감지 및 재초기화**를 먼저 검증한다.
 
-## 4. 축소 시스템 구조와 남은 병목 (E3)
-- 3단계(`32570e2`)에서 **공유 bias(`nv = 99`) + v/bias 선소거 envelope `LDLᵀ`**를 적용해 solve 비용을 `1415k → 197k`(−86%), 반복당 총 연산을 `2539k → 1232k`(−51%), arena를 `117 → 54 KB`로 줄였다.
-- 이제 남은 1순위 병목은 **vision Schur 누적(`619k`, 전체의 50%)**이다. 6단계에서 BA 투입 점 수 상한(Spatial Capping)과 점당 관측 수 상한(Track Subsampling)의 정확도–연산 트레이드오프를 측정한다.
+## 4. 축소 시스템 구조와 남은 병목 (E3 6단계)
+- **안정성 최우선 채택 원칙:** 혼돈 시퀀스(MH_05, V2_01~03) 반복 실행에서 발산률이 기준 구성 이하일 때만 비용 절감 옵션을 채택한다.
+- **점/관측 상한 기각:** 점당 관측 상한 4개는 최악 solve 연산을 −37% 줄였으나 혼돈 시퀀스 발산이 증가(2/20)해 기각, 점 상한 100/60은 V1_02 정확도 열화(+21~35%)로 기각했다.
+- **남은 비용 절감 후보:**
+  - **Powell dogleg:** arena 증가 없이 거부 step 재분해를 줄이는 대안(LM 거부율 11~18%).
+  - **`marg_sqrt`의 `gauge_project` 비용 절감(559k → 1091k):** 소거 전 전체 행에 투영하면 희소 행이 dense해져 QR 비용이 2배가 된다. 소거 후 남는 `R` 블록에만 투영하거나 `Q`가 0인 bias 열·행 스킵으로 절감 여부를 확인한다.
+  - **초기화 판정 이후 `reuse_linearization` 재판정:** 최악 solve −16~18% 이득을 안정성 훼손 없이 가져올 수 있는지 확인한다.
 
 ## 5. 매 frame 경로 + 키프레임 분리 (E4)
 - **왜곡 모델을 포함한 자이로 KLT 초기값:** 회전 homography `K·R·K⁻¹`은 정규화 평면 기준이다. 광각/어안 카메라(UZH-FPV KB4, EuRoC radtan)에서는 픽셀을 그대로 변환하면 가장자리 오차가 크므로, **`unproject → R 적용(깊이가 있으면 예측 pose 재투영) → project`(왜곡 포함)** 경로로 초기 위치를 예측해야 한다.
