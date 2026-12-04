@@ -1,0 +1,174 @@
+# E8 M6 pilot v1 (map re-association, variant D), 2026-12-05
+
+## map off / A (25 px, Hamming 50, ratio 0.8, PnP 2 px) / B (40, 40, 0.7, 4 px) / C (A + PnP >= 20 inliers, ratio >= 0.5)
+m6_c     MH_01_easy       0  resets,  accepted  0   links  0
+m6_off   MH_01_easy       0  resets,  accepted  0   links  0
+m6_off2  MH_01_easy       0  resets,  accepted  0   links  0
+m6_a     MH_01_easy       0  resets,  accepted  1   links  13
+m6_b     MH_01_easy       0  resets,  accepted  1   links  13
+m6_c     MH_02_easy       0  resets,  accepted  0   links  0
+m6_off   MH_02_easy       0  resets,  accepted  0   links  0
+m6_off2  MH_02_easy       0  resets,  accepted  0   links  0
+m6_a     MH_02_easy       0  resets,  accepted  6   links  86
+m6_b     MH_02_easy       0  resets,  accepted  7   links  92
+m6_c     MH_03_medium     0  resets,  accepted  0   links  0
+m6_off   MH_03_medium     0  resets,  accepted  0   links  0
+m6_off2  MH_03_medium     0  resets,  accepted  0   links  0
+m6_b     MH_03_medium     0  resets,  accepted  3   links  37
+m6_a     MH_03_medium     0  resets,  accepted  4   links  49
+m6_a     MH_04_difficult  0  resets,  accepted  0   links  0
+m6_b     MH_04_difficult  0  resets,  accepted  0   links  0
+m6_c     MH_04_difficult  0  resets,  accepted  0   links  0
+m6_off   MH_04_difficult  0  resets,  accepted  0   links  0
+m6_off2  MH_04_difficult  0  resets,  accepted  0   links  0
+m6_c     MH_05_difficult  0  resets,  accepted  0   links  0
+m6_off   MH_05_difficult  0  resets,  accepted  0   links  0
+m6_off2  MH_05_difficult  0  resets,  accepted  0   links  0
+m6_a     MH_05_difficult  0  resets,  accepted  1   links  15
+m6_b     MH_05_difficult  0  resets,  accepted  4   links  49
+m6_c     V1_01_easy       0  resets,  accepted  0   links  0
+m6_off   V1_01_easy       0  resets,  accepted  0   links  0
+m6_off2  V1_01_easy       0  resets,  accepted  0   links  0
+m6_b     V1_01_easy       0  resets,  accepted  13  links  181
+m6_a     V1_01_easy       0  resets,  accepted  9   links  122
+m6_c     V1_02_medium     0  resets,  accepted  0   links  0
+m6_off   V1_02_medium     0  resets,  accepted  0   links  0
+m6_off2  V1_02_medium     0  resets,  accepted  0   links  0
+m6_b     V1_02_medium     0  resets,  accepted  12  links  156
+m6_a     V1_02_medium     0  resets,  accepted  9   links  119
+m6_c     V1_03_difficult  0  resets,  accepted  0   links  0
+m6_off   V1_03_difficult  0  resets,  accepted  0   links  0
+m6_off2  V1_03_difficult  0  resets,  accepted  0   links  0
+m6_b     V1_03_difficult  0  resets,  accepted  10  links  126
+m6_a     V1_03_difficult  0  resets,  accepted  5   links  63
+m6_c     V2_01_easy       0  resets,  accepted  0   links  0
+m6_off   V2_01_easy       0  resets,  accepted  0   links  0
+m6_off2  V2_01_easy       0  resets,  accepted  0   links  0
+m6_a     V2_01_easy       0  resets,  accepted  1   links  12
+m6_b     V2_01_easy       0  resets,  accepted  1   links  12
+m6_c     V2_02_medium     0  resets,  accepted  0   links  0
+m6_off   V2_02_medium     0  resets,  accepted  0   links  0
+m6_off2  V2_02_medium     0  resets,  accepted  0   links  0
+m6_a     V2_02_medium     0  resets,  accepted  6   links  77
+m6_b     V2_02_medium     0  resets,  accepted  6   links  77
+m6_c     V2_03_difficult  0  resets,  accepted  0   links  0
+m6_off   V2_03_difficult  0  resets,  accepted  0   links  0
+m6_off2  V2_03_difficult  0  resets,  accepted  0   links  0
+m6_a     V2_03_difficult  0  resets,  accepted  1   links  13
+m6_b     V2_03_difficult  0  resets,  accepted  1   links  15
+
+## GT epipolar check of the accepted associations (tools/covis_check.py)
+m6_a: total: judged 524, wrong 185 (35.31%)
+m6_b: total: judged 708, wrong 235 (33.19%)
+
+## candidate study (best candidate per map point before the tests, GT epipolar < 3 px = consistent)
+### upright descriptors
+== V1_01_easy: 666387 candidates, GT-consistent 14.5%
+  ham   0- 20: n   5221 ok  41.6%
+  ham  20- 30: n   9584 ok  40.0%
+  ham  30- 40: n  16240 ok  37.1%
+  ham  40- 50: n  23434 ok  32.2%
+  ham  50- 64: n  44322 ok  25.5%
+  ham  64-256: n 567586 ok  11.6%
+  ratio 0.0-0.6 (ham<50): n  44099 ok  38.9%
+  ratio 0.6-0.7 (ham<50): n   3128 ok  26.9%
+  ratio 0.7-0.8 (ham<50): n   2729 ok  23.8%
+  ratio 0.8-0.9 (ham<50): n   2406 ok  22.2%
+  ratio 0.9-1.0 (ham<50): n   2117 ok  19.8%
+  pred dist 0-3 px (ham<50): n   2210 ok  72.7%
+  pred dist 3-6 px (ham<50): n   4608 ok  63.8%
+  pred dist 6-10 px (ham<50): n   6650 ok  54.8%
+  pred dist 10-20 px (ham<50): n  15518 ok  38.9%
+  pred dist 20-41 px (ham<50): n  25493 ok  21.0%
+  pred < 3 px any ham: n 9345 ok 63.1%  | median ham of ok 84, of wrong 104
+== MH_01_easy: 156372 candidates, GT-consistent 11.8%
+  ham   0- 20: n   1017 ok  39.6%
+  ham  20- 30: n   2115 ok  28.7%
+  ham  30- 40: n   4285 ok  25.7%
+  ham  40- 50: n   6946 ok  19.5%
+  ham  50- 64: n  14322 ok  15.7%
+  ham  64-256: n 127687 ok  10.0%
+  ratio 0.0-0.6 (ham<50): n  10093 ok  27.8%
+  ratio 0.6-0.7 (ham<50): n   1213 ok  15.7%
+  ratio 0.7-0.8 (ham<50): n   1174 ok  16.9%
+  ratio 0.8-0.9 (ham<50): n   1005 ok  14.5%
+  ratio 0.9-1.0 (ham<50): n    878 ok  14.5%
+  pred dist 0-3 px (ham<50): n    726 ok  60.5%
+  pred dist 3-6 px (ham<50): n   1248 ok  44.2%
+  pred dist 6-10 px (ham<50): n   1832 ok  39.1%
+  pred dist 10-20 px (ham<50): n   4007 ok  26.5%
+  pred dist 20-41 px (ham<50): n   6550 ok  10.6%
+  pred < 3 px any ham: n 2402 ok 44.0%  | median ham of ok 82, of wrong 97
+== V2_01_easy: 167773 candidates, GT-consistent 12.4%
+  ham   0- 20: n   1127 ok  35.4%
+  ham  20- 30: n   2373 ok  25.7%
+  ham  30- 40: n   4286 ok  20.3%
+  ham  40- 50: n   5954 ok  20.0%
+  ham  50- 64: n  11687 ok  16.8%
+  ham  64-256: n 142346 ok  11.1%
+  ratio 0.0-0.6 (ham<50): n  10862 ok  24.4%
+  ratio 0.6-0.7 (ham<50): n    881 ok  16.5%
+  ratio 0.7-0.8 (ham<50): n    782 ok  15.3%
+  ratio 0.8-0.9 (ham<50): n    629 ok  14.0%
+  ratio 0.9-1.0 (ham<50): n    586 ok  11.3%
+  pred dist 0-3 px (ham<50): n    781 ok  62.4%
+  pred dist 3-6 px (ham<50): n    952 ok  47.1%
+  pred dist 6-10 px (ham<50): n   1486 ok  35.8%
+  pred dist 10-20 px (ham<50): n   3719 ok  22.8%
+  pred dist 20-41 px (ham<50): n   6802 ok  11.1%
+  pred < 3 px any ham: n 2330 ok 49.7%  | median ham of ok 93, of wrong 103
+### oriented descriptors
+== V1_01_easy: 666387 candidates, GT-consistent 13.7%
+  ham   0- 20: n    410 ok  74.9%
+  ham  20- 30: n   1812 ok  71.9%
+  ham  30- 40: n   4200 ok  62.5%
+  ham  40- 50: n   6081 ok  51.6%
+  ham  50- 64: n  14566 ok  38.3%
+  ham  64-256: n 639318 ok  12.3%
+  ratio 0.0-0.6 (ham<50): n  11711 ok  60.9%
+  ratio 0.6-0.7 (ham<50): n    306 ok  35.6%
+  ratio 0.7-0.8 (ham<50): n    208 ok  29.8%
+  ratio 0.8-0.9 (ham<50): n    157 ok  25.5%
+  ratio 0.9-1.0 (ham<50): n    121 ok  19.0%
+  pred dist 0-3 px (ham<50): n   1072 ok  80.2%
+  pred dist 3-6 px (ham<50): n   2025 ok  74.7%
+  pred dist 6-10 px (ham<50): n   2376 ok  71.1%
+  pred dist 10-20 px (ham<50): n   3595 ok  55.8%
+  pred dist 20-41 px (ham<50): n   3435 ok  37.9%
+  pred < 3 px any ham: n 8837 ok 62.0%  | median ham of ok 105, of wrong 113
+== MH_01_easy: 156372 candidates, GT-consistent 11.1%
+  ham   0- 20: n     75 ok  52.0%
+  ham  20- 30: n    324 ok  42.9%
+  ham  30- 40: n    617 ok  44.2%
+  ham  40- 50: n   1187 ok  40.9%
+  ham  50- 64: n   3384 ok  28.8%
+  ham  64-256: n 150785 ok  10.2%
+  ratio 0.0-0.6 (ham<50): n   2060 ok  43.7%
+  ratio 0.6-0.7 (ham<50): n     76 ok  21.1%
+  ratio 0.7-0.8 (ham<50): n     39 ok  17.9%
+  ratio 0.8-0.9 (ham<50): n     19 ok  42.1%
+  ratio 0.9-1.0 (ham<50): n      9 ok  55.6%
+  pred dist 0-3 px (ham<50): n    262 ok  64.1%
+  pred dist 3-6 px (ham<50): n    414 ok  53.9%
+  pred dist 6-10 px (ham<50): n    509 ok  47.3%
+  pred dist 10-20 px (ham<50): n    599 ok  38.7%
+  pred dist 20-41 px (ham<50): n    419 ok  17.2%
+  pred < 3 px any ham: n 2164 ok 45.9%  | median ham of ok 103, of wrong 109
+== V2_01_easy: 167773 candidates, GT-consistent 12.1%
+  ham   0- 20: n     39 ok  71.8%
+  ham  20- 30: n    293 ok  44.0%
+  ham  30- 40: n    762 ok  40.7%
+  ham  40- 50: n   1484 ok  40.4%
+  ham  50- 64: n   3613 ok  25.8%
+  ham  64-256: n 161582 ok  11.3%
+  ratio 0.0-0.6 (ham<50): n   2382 ok  42.9%
+  ratio 0.6-0.7 (ham<50): n     76 ok  23.7%
+  ratio 0.7-0.8 (ham<50): n     47 ok  29.8%
+  ratio 0.8-0.9 (ham<50): n     46 ok  13.0%
+  ratio 0.9-1.0 (ham<50): n     27 ok  18.5%
+  pred dist 0-3 px (ham<50): n    303 ok  58.1%
+  pred dist 3-6 px (ham<50): n    457 ok  51.6%
+  pred dist 6-10 px (ham<50): n    509 ok  51.7%
+  pred dist 10-20 px (ham<50): n    688 ok  42.3%
+  pred dist 20-41 px (ham<50): n    621 ok  16.1%
+  pred < 3 px any ham: n 2321 ok 49.6%  | median ham of ok 108, of wrong 113

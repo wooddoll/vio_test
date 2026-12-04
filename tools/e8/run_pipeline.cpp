@@ -349,6 +349,7 @@ int main(int argc, char **argv)
                 "%d marginalization retries\n",
                 est->n_resets(), n_kf_vio, n_kf_vio ? sum_ba_ms / n_kf_vio : 0.0, n_kf_vio ? sum_marg_ms / n_kf_vio : 0.0,
                 n ? sum_fe / n : 0.0, est->n_marg_retries());
+    if (est) out.log("run_pipeline %s\n", est->map_summary().c_str());
     if (icsv) {
         std::fclose(icsv);
         out.log("run_pipeline init: %ld keyframes, %ld attempts\n", n_kf, n_try);

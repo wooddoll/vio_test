@@ -13,9 +13,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include <opencv2/features2d.hpp>
+
 #include "frontend.h"
 #include "imu_hist.h"
 #include "keyframes.h"
+#include "map.h"
 #include "vi_init.h"
 #include "vio/ba.h"
 
@@ -26,6 +29,7 @@ struct EstimatorOptions {
     FrontendOptions fe;
     KfOptions kf;
     InitOptions init;
+    MapOptions map;  // M6 map re-association (E8_MAP=0 turns it off, for controls on the same binary)
     // initialization gates (reports/E8.md 8, M3: from the init harness on 11 sequences)
     double init_max_rms_px = 1.5;
     double init_max_cond = 50.0;
@@ -113,6 +117,7 @@ public:
     std::vector<std::string> &events() { return ev_; }
     int n_resets() const { return n_resets_; }
     int n_marg_retries() const { return n_marg_retry_; }
+    std::string map_summary() const;
     // window keyframes (time, body pose) after the latest accepted initialization's BA
     const std::vector<std::pair<double, Pose>> &init_window() const { return init_win_; }
 
@@ -128,7 +133,10 @@ private:
     void set_bias_prior(double sig_ba, double sig_bg, double sig_v);
     bool solve(EstFrameOut *out, bool init_ba);
     bool marginalize_oldest(EstFrameOut *out);
-    void build_problem();
+    void build_problem(bool with_map = false);
+    void make_feat(const FrameObs &fo);   // descriptors of the keyframe just added (feat_)
+    void map_step(EstFrameOut *out);      // re-association of the newest keyframe (after its solve)
+    Pose host_pose(int q) const;          // host keyframe pose of problem point q (window or map)
     bool preint_window();  // IMU factors between consecutive keyframes at the current biases
     bool propagate(double t, double R_wb[9], double p[3], double v[3]);
     bool track_pose(const FrameObs &fo, double t, double R[9], double p[3], EstFrameOut *out);
@@ -173,6 +181,17 @@ private:
     std::vector<std::string> ev_;
     int n_resets_ = 0;
     int n_marg_retry_ = 0;
+    // map (M6)
+    Map map_;
+    std::unordered_map<long, std::vector<KfFeat>> feat_;  // window keyframe index -> features with descriptors
+    std::unordered_map<int, int> assoc_;                  // track id -> map point
+    cv::Ptr<cv::ORB> orb_;
+    const cv::Mat *img_ = nullptr;                        // image of the frame being processed
+    std::vector<uint8_t> kf_fixed_;
+    std::vector<int> map_host_;                           // problem map keyframe j -> map keyframe
+    int nmap_ = 0;                                        // map keyframes in the current problem
+    long n_assoc_try_ = 0, n_assoc_ok_ = 0, n_assoc_links_ = 0, n_assoc_drop_ = 0, n_map_solves_ = 0, sum_map_pts_ = 0;
+    long rej_[4] = {0, 0, 0, 0};
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still
     std::unordered_map<int, std::pair<float, float>> prev_uv_;

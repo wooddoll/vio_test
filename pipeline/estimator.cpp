@@ -10,6 +10,7 @@
 #include <unordered_map>
 
 #include "geom.h"
+#include "vio/hamming.h"
 #include "vio/pose_only.h"
 
 namespace vio {
@@ -58,6 +59,11 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     ko.min_interval = o.kf_min_interval;
     km_ = KeyframeManager(ko);
     if (const char *e = std::getenv("E8_VPIV")) o_.marg_vision_pivot = std::atof(e);  // experiments
+    if (const char *e = std::getenv("E8_MAP")) o_.map.enable = std::atoi(e) != 0;
+    if (const char *e = std::getenv("E8_MAP_ORIENT")) o_.map.oriented = std::atoi(e) != 0;
+    if (const char *e = std::getenv("E8_MAPOPT"))  // experiments: search px, max Hamming, ratio, PnP threshold px
+        std::sscanf(e, "%f,%d,%f,%f,%d,%f", &o_.map.search_px, &o_.map.max_hamming, &o_.map.ratio, &o_.map.pnp_thr_px,
+                    &o_.map.pnp_min_inliers, &o_.map.min_inlier_ratio);
     std::memcpy(T_bc_, T_bc, sizeof T_bc_);
     Tbc_ = pose_from_T(T_bc);
     Tcb_ = inverse(Tbc_);
@@ -88,6 +94,9 @@ void Estimator::reset(const char *why, double t)
     km_.clear();
     ks_.clear();
     imu_.clear();
+    map_.clear();  // a new world frame (relocalization into the old map: M6 later)
+    assoc_.clear();
+    feat_.clear();
     have_prior_ = false;
     g3::eye(Rg_);
     n_resets_++;
@@ -194,7 +203,7 @@ bool Estimator::track_pose(const FrameObs &fo, double t, double R[9], double p[3
     return true;
 }
 
-void Estimator::build_problem()
+void Estimator::build_problem(bool with_map)
 {
     const auto &W = km_.window();
     const auto &L = km_.landmarks();
@@ -204,9 +213,19 @@ void Estimator::build_problem()
         float x, y;
     };
     std::unordered_map<int, std::vector<View>> views;
+    const bool use_map = with_map && o_.map.enable && !assoc_.empty();
+    std::unordered_map<int, std::vector<View>> mviews;  // map point -> window observations
     for (int k = 0; k < N; k++)
-        for (const auto &o : W[k].obs)
+        for (const auto &o : W[k].obs) {
+            if (use_map) {
+                auto it = assoc_.find(o.id);
+                if (it != assoc_.end()) {  // this track is the map point's: observations go there
+                    mviews[it->second].push_back({k, o.x, o.y});
+                    continue;
+                }
+            }
             if (L.count(o.id)) views[o.id].push_back({k, o.x, o.y});
+        }
     struct Cand {
         int id, n;
     };
@@ -216,8 +235,9 @@ void Estimator::build_problem()
     std::sort(cand.begin(), cand.end(), [](const Cand &a, const Cand &b) { return a.n != b.n ? a.n > b.n : a.id < b.id; });
     host_.clear(), px_.clear(), py_.clear(), rho_.clear(), begin_.clear(), okf_.clear(), ou_.clear(), ov_.clear(), pid_.clear();
     begin_.push_back(0);
+    const int max_win = use_map ? VIO_MAX_LANDMARKS - o_.map.max_map_points : VIO_MAX_LANDMARKS;
     for (const auto &c : cand) {
-        if ((int)host_.size() >= VIO_MAX_LANDMARKS) break;
+        if ((int)host_.size() >= max_win) break;
         const auto &vs = views[c.id];
         const Landmark &lm = L.at(c.id);
         const Pose &Th = W[vs[0].k].T_wc;
@@ -232,6 +252,51 @@ void Estimator::build_problem()
         pid_.push_back(c.id);
         for (size_t m = 1; m < vs.size(); m++) okf_.push_back((uint8_t)vs[m].k), ou_.push_back(vs[m].x), ov_.push_back(vs[m].y);
         begin_.push_back((int32_t)okf_.size());
+    }
+    // map points: hosted in their (fixed) map keyframes, the most observed hosts first
+    nmap_ = 0;
+    map_host_.clear();
+    if (use_map && !mviews.empty()) {
+        std::unordered_map<int, int> per_host;
+        for (const auto &e : mviews) per_host[map_.points()[e.first].host] += (int)e.second.size();
+        std::vector<std::pair<int, int>> hosts(per_host.begin(), per_host.end());
+        std::sort(hosts.begin(), hosts.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        std::unordered_map<int, int> slot;
+        for (const auto &h : hosts) {
+            if ((int)map_host_.size() >= VIO_MAX_MAP_KF) break;
+            slot[h.first] = N + (int)map_host_.size();
+            map_host_.push_back(h.first);
+        }
+        std::vector<std::pair<int, int>> mp;  // (map point, observations)
+        for (const auto &e : mviews)
+            if (slot.count(map_.points()[e.first].host)) mp.push_back({e.first, (int)e.second.size()});
+        std::sort(mp.begin(), mp.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        for (const auto &e : mp) {
+            if ((int)host_.size() >= VIO_MAX_LANDMARKS) break;
+            const MapPoint &q = map_.points()[e.first];
+            const Pose &Th = map_.keyframes()[q.host].T_wc;
+            double d[3] = {q.X[0] - Th.p[0], q.X[1] - Th.p[1], q.X[2] - Th.p[2]}, cpt[3];
+            g3::mtv(Th.R, d, cpt);
+            if (!(cpt[2] > 0.05)) continue;
+            host_.push_back((uint8_t)slot[q.host]);
+            px_.push_back(q.hx), py_.push_back(q.hy);
+            rho_.push_back((float)(1.0 / cpt[2]));
+            pid_.push_back(-(e.first + 1));  // map point marker
+            const auto &vs = mviews[e.first];  // at most VIO_MAX_OBS_PER_POINT targets: the newest
+            for (size_t m = vs.size() > VIO_MAX_OBS_PER_POINT ? vs.size() - VIO_MAX_OBS_PER_POINT : 0; m < vs.size(); m++)
+                okf_.push_back((uint8_t)vs[m].k), ou_.push_back(vs[m].x), ov_.push_back(vs[m].y);
+            begin_.push_back((int32_t)okf_.size());
+        }
+        nmap_ = (int)map_host_.size();
+    }
+    kf_fixed_.assign(N + nmap_, 0);
+    for (int j = 0; j < nmap_; j++) {
+        kf_fixed_[N + j] = 1;
+        const Pose &T = map_.keyframes()[map_host_[j]].T_wc;
+        double t[3];
+        for (int i = 0; i < 9; i++) bs_.R[N + j][i] = (float)T.R[3 * (i % 3) + i / 3];
+        g3::mtv(T.R, T.p, t);
+        for (int i = 0; i < 3; i++) bs_.t[N + j][i] = (float)(-t[i]), bs_.v[N + j][i] = 0, bs_.ba[N + j][i] = 0, bs_.bg[N + j][i] = 0;
     }
     for (int k = 0; k < N; k++) {
         const Pose &T = W[k].T_wc;
@@ -286,14 +351,149 @@ bool Estimator::debug_at(double t) const
     return false;
 }
 
+Pose Estimator::host_pose(int q) const
+{
+    const int h = host_[q];
+    const int N = (int)km_.window().size();
+    return h < N ? km_.window()[h].T_wc : map_.keyframes()[map_host_[h - N]].T_wc;
+}
+
+void Estimator::make_feat(const FrameObs &fo)
+{
+    if (!o_.map.enable) return;
+    const long idx = km_.window().back().index;
+    std::vector<KfFeat> &F = feat_[idx];
+    F.clear();
+    std::vector<cv::KeyPoint> kp;
+    for (size_t i = 0; i < fo.obs.size(); i++) {
+        const auto &o = fo.obs[i];
+        KfFeat f;
+        f.id = o.id, f.u = o.u, f.v = o.v, f.x = o.x, f.y = o.y;
+        F.push_back(f);
+        float ang = 0.0f;  // upright unless oriented (intensity centroid over a radius-15 disc, as ORB)
+        if (o_.map.oriented && img_) {
+            const int cu = (int)std::lround(o.u), cv0 = (int)std::lround(o.v), R = 15;
+            if (cu >= R && cv0 >= R && cu < img_->cols - R && cv0 < img_->rows - R) {
+                double m10 = 0, m01 = 0;
+                for (int dy = -R; dy <= R; dy++) {
+                    const uint8_t *row = img_->ptr<uint8_t>(cv0 + dy);
+                    const int w = (int)std::sqrt((double)(R * R - dy * dy));
+                    for (int dx = -w; dx <= w; dx++) m10 += dx * row[cu + dx], m01 += dy * row[cu + dx];
+                }
+                ang = (float)(std::atan2(m01, m10) * 180.0 / M_PI);
+                if (ang < 0) ang += 360.0f;
+            }
+        }
+        kp.emplace_back(cv::Point2f(o.u, o.v), 31.0f, ang, 0.0f, 0, (int)i);  // level 0
+    }
+    if (!img_ || kp.empty()) return;
+    if (orb_.empty()) orb_ = cv::ORB::create(500);
+    cv::Mat desc;
+    orb_->compute(*img_, kp, desc);  // drops keypoints near the border
+    for (int r = 0; r < desc.rows && r < (int)kp.size(); r++) {
+        KfFeat &f = F[kp[r].class_id];
+        std::memcpy(f.desc.data(), desc.ptr<uint8_t>(r), 32);
+        f.has_desc = true;
+    }
+    if (std::getenv("E8_DESC_SELFTEST") && km_.window().size() >= 2) {  // same track, previous keyframe
+        auto pt = feat_.find(km_.window()[km_.window().size() - 2].index);
+        if (pt != feat_.end()) {
+            std::unordered_map<int, const KfFeat *> prev;
+            for (const auto &f : pt->second)
+                if (f.has_desc) prev[f.id] = &f;
+            long sum = 0, n = 0;
+            for (const auto &f : F) {
+                auto it = prev.find(f.id);
+                if (!f.has_desc || it == prev.end()) continue;
+                sum += vio_hamming256(f.desc.data(), it->second->desc.data()), n++;
+            }
+            char b[120];
+            std::snprintf(b, sizeof b, "desc selftest: %ld tracks, mean Hamming %.1f\n", n, n ? double(sum) / n : 0.0);
+            ev_.push_back(b);
+        }
+    }
+    // features of keyframes no longer in the window are not needed
+    for (auto it = feat_.begin(); it != feat_.end();) {
+        bool in = false;
+        for (const auto &k : km_.window()) in |= k.index == it->first;
+        it = in ? std::next(it) : feat_.erase(it);
+    }
+}
+
+void Estimator::map_step(EstFrameOut *out)
+{
+    (void)out;
+    if (!o_.map.enable) return;
+    const auto &W = km_.window();
+    // associations of tracks that left the window are no longer needed
+    {
+        std::unordered_map<int, char> live;
+        for (const auto &k : W)
+            for (const auto &o : k.obs) live[o.id] = 1;
+        for (auto it = assoc_.begin(); it != assoc_.end();) it = live.count(it->first) ? std::next(it) : assoc_.erase(it);
+    }
+    auto ft = feat_.find(W.back().index);
+    if (ft == feat_.end() || map_.points().empty()) return;
+    std::vector<std::pair<int, int>> links;
+    AssocStats st;
+    static const bool log_cand = std::getenv("E8_MAP_LOGCAND") != nullptr;
+    map_.associate(W.back(), ft->second, cam_, o_.map, km_.landmarks(), assoc_, mem_, &links, &st, log_cand ? &ev_ : nullptr);
+    if (st.candidates == 0) return;
+    n_assoc_try_++;
+    rej_[st.reject]++;
+    if (st.reject >= 2) {
+        char b[220];
+        std::snprintf(b, sizeof b, "estimator: map reject at %.6f: matches %d ransac %d inliers %d reason %d rms %.2f sigma %.3f m %.2f deg dp %.3f drot %.2f\n",
+                      W.back().t, st.matches, st.ransac_inliers, st.inliers, st.reject == 2 ? st.pnp_reason : 9, st.pnp_rms, st.sigma_pos, st.sigma_rot,
+                      st.dp, st.drot_deg);
+        ev_.push_back(b);
+    }
+    if (links.empty()) return;
+    n_assoc_ok_++;
+    for (const auto &l : links) {
+        assoc_[l.first] = l.second;
+        n_assoc_links_++;
+        MapPoint &p = map_.points()[l.second];
+        p.n_assoc++;
+        const KfFeat *f = nullptr;
+        for (const auto &x : ft->second)
+            if (x.id == l.first) f = &x;
+        if (!f) continue;
+        char b[200];  // tools/covis_check.py format (normalized coordinates)
+        std::snprintf(b, sizeof b, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 0\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, f->x, f->y);
+        ev_.push_back(b);
+    }
+    char b[200];
+    std::snprintf(b, sizeof b, "estimator: map assoc at %.6f: candidates %d matches %d inliers %d dp %.3f m drot %.2f deg, %zu links\n",
+                  W.back().t, st.candidates, st.matches, st.inliers, st.dp, st.drot_deg, links.size());
+    ev_.push_back(b);
+}
+
+std::string Estimator::map_summary() const
+{
+    char b[300];
+    std::snprintf(b, sizeof b,
+                  "map %s: %zu keyframes %zu points, association attempts %ld accepted %ld (rejected: few matches %ld, pnp %ld, drift bound %ld), "
+                  "links %ld dropped %ld, solves with map %ld (mean %.1f map points)",
+                  o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
+                  n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0);
+    return b;
+}
+
 bool Estimator::solve(EstFrameOut *out, bool init_ba)
 {
     const auto t0 = std::chrono::steady_clock::now();
-    build_problem();
+    build_problem(!init_ba);
     const int N = (int)km_.window().size();
     BaProblem P;
     fill_problem(&P, N, host_, px_, py_, begin_, okf_, ou_, ov_, imu_, o_.g_norm, R_bc_f_, p_bc_f_, o_.kf.focal,
                  have_prior_ ? &prior_ : nullptr);
+    if (nmap_ > 0) {
+        P.num_kf = N + nmap_;
+        P.kf_fixed = kf_fixed_.data();
+        n_map_solves_++;
+        for (int q : pid_) sum_map_pts_ += q < 0;
+    }
     BaOptions opt;
     ba_default_options(&opt);
     opt.max_iterations = init_ba ? 30 : o_.iters;
@@ -358,8 +558,9 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
     }
     const auto &W = km_.window();
     int n_out = 0;
+    std::vector<int> drop_mp;
     for (size_t q = 0; q < host_.size(); q++) {
-        const Pose &Th = W[host_[q]].T_wc;
+        const Pose Th = host_pose((int)q);
         const double r = rho_[q];
         const double c[3] = {px_[q] / r, py_[q] / r, 1.0 / r};
         double Xw[3];
@@ -378,6 +579,10 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
             e += o_.kf.focal * std::sqrt((x - ou_[m]) * (x - ou_[m]) + (y - ov_[m]) * (y - ov_[m]));
             ne++;
         }
+        if (pid_[q] < 0) {  // map point: the map is not changed; a bad association is dropped
+            if (ne > 0 && e / ne > 3.0) drop_mp.push_back(-pid_[q] - 1);
+            continue;
+        }
         if (ne > 0 && e / ne > 3.0) {
             km_.erase_landmark(pid_[q]);
             n_out++;
@@ -386,6 +591,12 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
         km_.set_landmark(pid_[q], X, begin_[q + 1] - begin_[q] + 1);
     }
     (void)n_out;
+    if (!drop_mp.empty()) {
+        std::sort(drop_mp.begin(), drop_mp.end());
+        for (auto it = assoc_.begin(); it != assoc_.end();)
+            if (std::binary_search(drop_mp.begin(), drop_mp.end(), it->second)) it = assoc_.erase(it), n_assoc_drop_++;
+            else ++it;
+    }
     // re-preintegrate when the biases moved from the linearization point (VINS thresholds)
     bool repre = false;
     for (const auto &f : imu_) {
@@ -500,6 +711,13 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
         std::snprintf(buf, sizeof buf, "estimator: marginalization failed (%d), prior dropped\n", mr.status);
         ev_.push_back(buf);
     }
+    if (o_.map.enable && st_ == EstState::VIO) {
+        const auto &W0 = km_.window().front();
+        auto it = feat_.find(W0.index);
+        static const std::vector<KfFeat> none;
+        map_.add_keyframe(W0, it != feat_.end() ? it->second : none, km_.landmarks(), assoc_);
+        if (it != feat_.end()) feat_.erase(it);
+    }
     km_.pop_oldest();
     ks_.erase(ks_.begin());
     if (!imu_.empty()) imu_.erase(imu_.begin());
@@ -581,6 +799,7 @@ bool Estimator::try_static_init(double t, const FrameObs &fo)
     Tb.p[0] = Tb.p[1] = Tb.p[2] = 0;
     km_.clear();
     km_.add_keyframe(frame_, fo, compose(Tb, Tbc_), false, false);
+    make_feat(fo);
     ks_.assign(1, KfState{});
     for (int a = 0; a < 3; a++) ks_[0].v[a] = 0, ks_[0].ba[a] = 0, ks_[0].bg[a] = (float)mg[a];
     imu_.clear();
@@ -719,6 +938,7 @@ bool Estimator::health_check(double t, EstFrameOut *out)
 
 void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out)
 {
+    img_ = &img;
     *out = EstFrameOut();
     out->t = t;
     frame_++;
@@ -797,6 +1017,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
         const KfDecision d = km_.decide(fo, compose(Tb, Tbc_));
         if (d.is_kf) {
             km_.add_keyframe(frame_, fo, compose(Tb, Tbc_), true, true);
+            make_feat(fo);
             out->is_kf = true;
             if ((int)km_.window().size() == o_.kf.window && ih_.covers(km_.window().front().t, t) && try_init(t)) {
                 out->initialized_now = true;
@@ -819,6 +1040,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
             // IMU factor is re-preintegrated over the longer interval (no motion in it)
             const int n = (int)km_.window().size() - 1;
             km_.refresh_newest(frame_, fo);
+            make_feat(fo);
             ks_[n].v[0] = ks_[n].v[1] = ks_[n].v[2] = 0;
             bool ok = true;
             if (n >= 1) ok = ih_.preintegrate(km_.window()[n - 1].t, t, ks_[n - 1].ba, ks_[n - 1].bg, noise_, &imu_[n - 1].pre);
@@ -862,6 +1084,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
                 std::memcpy(ns.bg, ks_.back().bg, sizeof ns.bg);
                 const double t_prev = km_.window().back().t;
                 km_.add_keyframe(frame_, fo, Twc, false, false);
+                make_feat(fo);
                 ks_.push_back(ns);
                 ImuFactor f;
                 f.kf_i = (int)km_.window().size() - 2, f.kf_j = f.kf_i + 1;
@@ -881,6 +1104,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
                     reset(why, t);
                     out->reset = true;
                 } else {
+                    map_step(out);
                     const Pose Tw = body_of((int)km_.window().size() - 1);
                     std::memcpy(R, Tw.R, sizeof R);
                     std::memcpy(p, Tw.p, sizeof p);
