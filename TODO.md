@@ -192,6 +192,8 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
   - **2단계:** 1a/1b 실데이터 검증 후 남는 실패 구간(저텍스처·급회전 복귀 등)에 **Active Rescue**와 **E5 Direct(`sparse_align`) 조건부 폴백**(트랙 < 50일 때만, 평소 비용 0)을 추가한다.
 - [x] **(리뷰 1순위) `track_bench` 전체 실행**(2026-12-04, `reports/E4.md`): 피라미드 3단에서는 예측 방식의 차이가 없다. FB(1 px)는 매 프레임 트랙의 8.6%를 버려 붕괴 프레임(트랙 < 50) 43.6회/시퀀스. 2-point만(gyro, FB 끔)이면 붕괴 2.2회, 트랙 1.3~1.5배, epi > 2 px 3.7% → 0.9%, LK 비용 절반. gyro 예측은 피라미드를 1단으로 줄일 때 붕괴를 135 → 91(EuRoC), 33.5 → 12.5(UZH)로 줄인다
   - [ ] VIO에 통합해 frontend 후보(2-point만 + gyro, 피라미드 2~3단 기본 vs 1단 비교) vs FB의 ATE와 발산률 비교. 채택은 이 결과로
+    - 1차(VINS frontend, 혼돈 4개 시퀀스 ×3, `reports/E4.md`): FB 끔 + 2-point는 V2_03 불량 초기화 3/3, MH_05 +38%. FB 끔만 쓰면 V2_03 ATE 2.2배. 둘 다 기각한다. VINS는 매 프레임 보충하므로 FB가 붕괴로 이어지지 않는다
+    - [ ] 후속: FB + 2-point(`ft_fbr2`), FB 끔 + 초기화 뒤에만 2-point(`ft_r2i`)
   - [ ] 2-point만 쓸 때 남는 에피폴라선 방향 오매칭을 pose-only가 받는지 확인
 - [ ] 자이로 기반 KLT 초기값(회전 homography `K·R·K⁻¹`, 깊이를 아는 점은 IMU 예측 pose로 재투영)을 구현하고, 예측 없음 / 등속 외삽과 비교 (UZH-FPV 필수)
   - [x] 회전 전용 예측 구현(`vio/frontend.h`, 왜곡 포함 unproject → R → project), 합성 검증(`reports/E4.md`). 실데이터 비교는 위 track_bench 전체 실행으로

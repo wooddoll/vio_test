@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -204,6 +205,7 @@ int main(int argc, char **argv)
     if (a.count("--levels")) ko.levels = std::atoi(a["--levels"].c_str());  // pyramid levels above the base
     if (a.count("--win")) ko.win = std::atoi(a["--win"].c_str());
     if (a.count("--fb-thr")) ko.fb_thresh = (float)std::atof(a["--fb-thr"].c_str());
+    if (a.count("--fb-levels")) ko.fb_levels = std::atoi(a["--fb-levels"].c_str());  // VINS: 1
     ko.detector = a["--detector"] == "fast" ? 1 : 0;
     vio::KltTracker trk(ko);
     VioHistLut lut;
@@ -217,6 +219,19 @@ int main(int argc, char **argv)
     long sum_r2 = 0, r2_frames = 0, r2_rot = 0;
     long epi_n = 0, epi_out1 = 0, epi_out2 = 0, epi_out5 = 0, pred_n = 0, pred_ok = 0, low_frames = 0;
     std::vector<double> epi_err;
+    // FB distance histogram (all continued tracks) and, on EuRoC, the GT epipolar error per bin.
+    // Measured on the FB candidates (every LK success before the FB decision), so the tracking
+    // itself runs with the normal threshold.
+    static const double fb_edges[] = {0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 1e30};
+    const int NB = 11;  // + 1 bin for backward LK failure
+    long fb_cnt[NB + 1] = {0}, fb_en[NB + 1] = {0}, fb_e1[NB + 1] = {0}, fb_e2[NB + 1] = {0}, fb_e5[NB + 1] = {0};
+    std::vector<float> fb_all;
+    auto fb_bin = [&](float d) {
+        if (!std::isfinite(d)) return NB;
+        int b = 0;
+        while (b < NB - 1 && d > fb_edges[b]) b++;
+        return b;
+    };
     double prev_t = -1.0;
     for (size_t k = 0; k < frames.size() && (max_frames <= 0 || static_cast<int>(k) < max_frames); k++) {
         cv::Mat raw = cv::imread(frames[k].second, cv::IMREAD_GRAYSCALE);
@@ -304,6 +319,37 @@ int main(int argc, char **argv)
                 r2_rot += rr.rotation_only;
             }
         }
+        // FB distance of every LK success before the FB decision (FB rejects included), and on EuRoC
+        // its GT epipolar error, so the threshold can be judged against an independent error.
+        if (ko.fb_check) {
+            const auto &CP = trk.cand_prev(), &CN = trk.cand_next();
+            const auto &CF = trk.cand_fb();
+            const auto &CA = trk.cand_age();
+            Pose h0, h1;
+            const bool have = euroc && prev_t > 0 && gt_at(gt, prev_t, &h0) && gt_at(gt, t, &h1);
+            Eigen::Matrix3d R01c;
+            Eigen::Vector3d t01c;
+            if (have) {
+                const Eigen::Matrix3d Rw0 = h0.q.toRotationMatrix() * R_bc, Rw1 = h1.q.toRotationMatrix() * R_bc;
+                const Eigen::Vector3d p0 = h0.p + h0.q * T_bc.topRightCorner<3, 1>(), p1 = h1.p + h1.q * T_bc.topRightCorner<3, 1>();
+                R01c = Rw0.transpose() * Rw1;
+                t01c = Rw0.transpose() * (p1 - p0);
+            }
+            for (size_t i = 0; i < CF.size(); i++) {
+                const int b = fb_bin(CF[i]);
+                fb_cnt[b]++;
+                if (std::isfinite(CF[i])) fb_all.push_back(CF[i]);
+                if (!have || t01c.norm() <= 0.005 || CA[i] < 2) continue;
+                float f0[3], f1[3];
+                const float q0[2] = {CP[i].x, CP[i].y}, q1[2] = {CN[i].x, CN[i].y};
+                if (!vio_cam_unproject(&cam, q0, f0) || !vio_cam_unproject(&cam, q1, f1)) continue;
+                const Eigen::Vector3d b0(f0[0], f0[1], f0[2]), b1(f1[0], f1[1], f1[2]);
+                const Eigen::Vector3d nrm = t01c.cross(R01c * b1);
+                if (nrm.norm() < 1e-9) continue;
+                const double e = std::asin(std::min(1.0, std::fabs(b0.dot(nrm)) / nrm.norm())) * cam.fx;
+                fb_en[b]++, fb_e1[b] += e > 1.0, fb_e2[b] += e > 2.0, fb_e5[b] += e > 5.0;
+            }
+        }
         // epipolar check of continued tracks against the GT relative pose. EuRoC only: the UZH-FPV
         // GT orientation is an estimate, not reliable (UZH is judged by ATE only), so epi_* stay empty
         Pose g0, g1;
@@ -371,5 +417,20 @@ int main(int argc, char **argv)
                 epi_n ? double(epi_out1) / epi_n : 0.0, epi_n ? double(epi_out2) / epi_n : 0.0,
                 epi_n ? double(epi_out5) / epi_n : 0.0, pred_n ? double(pred_ok) / pred_n : 0.0,
                 double(sum_lk) / n_frames, sum_r2 / fin, r2_frames ? double(r2_rot) / r2_frames : 0.0);
+    if (!fb_all.empty()) {
+        std::sort(fb_all.begin(), fb_all.end());
+        auto q = [&](double p) { return fb_all[std::min(fb_all.size() - 1, size_t(p * fb_all.size()))]; };
+        long tot = 0;
+        for (int b = 0; b <= NB; b++) tot += fb_cnt[b];
+        std::printf("fb_dist p50=%.3f p90=%.3f p95=%.3f p99=%.3f mean=%.3f back_fail=%.4f\n", q(0.5), q(0.9), q(0.95),
+                    q(0.99), std::accumulate(fb_all.begin(), fb_all.end(), 0.0) / fb_all.size(),
+                    tot ? double(fb_cnt[NB]) / tot : 0.0);
+        std::printf("fb_bin upper  share  epi_n  epi_gt1  epi_gt2  epi_gt5\n");
+        for (int b = 0; b <= NB; b++)
+            std::printf("fb_bin %s %.4f %ld %.4f %.4f %.4f\n",
+                        b == NB ? "fail" : (b == NB - 1 ? "inf" : cv::format("%.2f", fb_edges[b]).c_str()),
+                        tot ? double(fb_cnt[b]) / tot : 0.0, fb_en[b], fb_en[b] ? double(fb_e1[b]) / fb_en[b] : 0.0,
+                        fb_en[b] ? double(fb_e2[b]) / fb_en[b] : 0.0, fb_en[b] ? double(fb_e5[b]) / fb_en[b] : 0.0);
+    }
     return 0;
 }

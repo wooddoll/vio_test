@@ -1,0 +1,15 @@
+frames=3040 tracks_per_frame=200.0 track_len_mean=33.18 track_len_p50=4 track_len_p90=85 len_ge10=0.361 lost_per_frame=5.96 lk_fail=0.0056 fb_reject=0.0191 border=0.0051 new_per_frame=6.03 low_frames=1 epi_n=509529 epi_med_px=0.071 epi_gt1=0.0228 epi_gt2=0.0078 epi_gt5=0.0020 pred_ok=1.000 lk_points_per_frame=399.9 r2_reject=0.0000 r2_rot_frames=0.000
+fb_dist p50=0.004 p90=0.068 p95=0.200 p99=3.424 mean=0.277 back_fail=0.0015
+fb_bin upper  share  epi_n  epi_gt1  epi_gt2  epi_gt5
+fb_bin 0.10 0.9199 468199 0.0089 0.0019 0.0003
+fb_bin 0.25 0.0357 18466 0.1233 0.0402 0.0083
+fb_bin 0.50 0.0160 7649 0.2232 0.0830 0.0193
+fb_bin 0.75 0.0061 2758 0.3024 0.1273 0.0370
+fb_bin 1.00 0.0031 1376 0.3438 0.1613 0.0472
+fb_bin 1.50 0.0032 1337 0.4196 0.2102 0.0613
+fb_bin 2.00 0.0017 679 0.4875 0.2754 0.0957
+fb_bin 3.00 0.0022 813 0.5720 0.3604 0.1205
+fb_bin 5.00 0.0026 931 0.6488 0.4640 0.1858
+fb_bin 10.00 0.0027 889 0.6637 0.5456 0.3161
+fb_bin inf 0.0054 1552 0.7629 0.6901 0.5979
+fb_bin fail 0.0015 261 0.3985 0.2835 0.2146

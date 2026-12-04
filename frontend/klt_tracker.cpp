@@ -26,19 +26,24 @@ void KltTracker::process(const cv::Mat &img, const std::vector<cv::Point2f> *sta
                                  cv::OPTFLOW_USE_INITIAL_FLOW);
         st->lk_points += static_cast<int>(pts_.size());
         std::vector<uchar> back_ok(pts_.size(), 1);
+        std::vector<float> fbd(pts_.size(), -1.0f);
         if (opt_.fb_check) {
             std::vector<cv::Point2f> back = pts_;
             std::vector<uchar> bs;
-            cv::calcOpticalFlowPyrLK(pyr, pyr_prev_, nxt, back, bs, err, win, opt_.levels, tc,
+            cv::calcOpticalFlowPyrLK(pyr, pyr_prev_, nxt, back, bs, err, win,
+                                     opt_.fb_levels < 0 ? opt_.levels : opt_.fb_levels, tc,
                                      cv::OPTFLOW_USE_INITIAL_FLOW);
             st->lk_points += static_cast<int>(pts_.size());
             for (size_t i = 0; i < pts_.size(); i++) {
                 const cv::Point2f d = back[i] - pts_[i];
                 back_ok[i] = bs[i] && d.x * d.x + d.y * d.y <= opt_.fb_thresh * opt_.fb_thresh;
+                fbd[i] = bs[i] ? std::sqrt(d.x * d.x + d.y * d.y) : INFINITY;
             }
         }
         std::vector<cv::Point2f> np, pp;
         std::vector<int> nid, nage;
+        std::vector<float> nfb;
+        cprev_.clear(), cnext_.clear(), cfb_.clear(), cage_.clear();
         const float W = static_cast<float>(img.cols), H = static_cast<float>(img.rows), b = opt_.border;
         for (size_t i = 0; i < pts_.size(); i++) {
             const cv::Point2f &q = nxt[i];
@@ -49,7 +54,10 @@ void KltTracker::process(const cv::Mat &img, const std::vector<cv::Point2f> *sta
             } else if (q.x < b || q.y < b || q.x > W - 1 - b || q.y > H - 1 - b) {
                 st->border++;
                 keep = false;
-            } else if (!back_ok[i]) {
+            } else {
+                cprev_.push_back(pts_[i]), cnext_.push_back(q), cfb_.push_back(fbd[i]), cage_.push_back(age_[i]);
+            }
+            if (keep && !back_ok[i]) {
                 st->fb_reject++;
                 keep = false;
             }
@@ -61,13 +69,17 @@ void KltTracker::process(const cv::Mat &img, const std::vector<cv::Point2f> *sta
             pp.push_back(pts_[i]);
             nid.push_back(ids_[i]);
             nage.push_back(age_[i] + 1);
+            nfb.push_back(fbd[i]);
         }
         pts_.swap(np);
         prev_.swap(pp);
         ids_.swap(nid);
         age_.swap(nage);
+        fb_.swap(nfb);
     } else {
         prev_ = pts_;
+        fb_.assign(pts_.size(), -1.0f);
+        cprev_.clear(), cnext_.clear(), cfb_.clear(), cage_.clear();
     }
     st->survived = static_cast<int>(pts_.size());
     detect(img, st);
@@ -84,10 +96,10 @@ int KltTracker::reject(const std::vector<unsigned char> &keep, std::vector<int> 
             removed++;
             continue;
         }
-        pts_[j] = pts_[i], prev_[j] = prev_[i], ids_[j] = ids_[i], age_[j] = age_[i];
+        pts_[j] = pts_[i], prev_[j] = prev_[i], ids_[j] = ids_[i], age_[j] = age_[i], fb_[j] = fb_[i];
         j++;
     }
-    pts_.resize(j), prev_.resize(j), ids_.resize(j), age_.resize(j);
+    pts_.resize(j), prev_.resize(j), ids_.resize(j), age_.resize(j), fb_.resize(j);
     return removed;
 }
 
@@ -150,6 +162,7 @@ void KltTracker::detect(const cv::Mat &img, KltFrameStats *st)
             prev_.push_back(q);
             ids_.push_back(next_id_++);
             age_.push_back(1);
+            fb_.push_back(-1.0f);
             cv::circle(mask, q, static_cast<int>(opt_.min_distance), cv::Scalar(0), -1);
         }
         budget -= static_cast<int>(corners.size());

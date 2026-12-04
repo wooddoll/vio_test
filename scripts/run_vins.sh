@@ -11,7 +11,7 @@
 #   windows/         E1 window dumps (vio-stats patch), every VINS_DUMP_EVERY-th
 #                    steady-state optimization (env, default 20, 0 = off; not in git)
 #
-# Environment VINS_CORE_* and VINS_FRAME_PARITY (local vio-core-backend branch, dev_plan E3 step 5) are passed
+# Environment VINS_CORE_*, VINS_FT_* (frontend experiment) and VINS_FRAME_PARITY (local vio-core-backend branch, dev_plan E3 step 5) are passed
 # to the node, e.g. VINS_CORE_BACKEND=1 for the core float32 backend.
 #
 # Note: VINS limits solver time (max_solver_time), so results depend on CPU
@@ -43,7 +43,7 @@ C=/vio_test/results/E0/$NAME/$SEQ
 sed -i -e "s|^output_path:.*|output_path: \"$C/\"|" \
        -e "s|^show_track:.*|show_track: 0|" "$OUT/$CFG"
 
-CORE_ENV="$(env | grep -E '^VINS_(CORE_|FRAME_PARITY=)' | tr '\n' ' ' || true)"
+CORE_ENV="$(env | grep -E '^VINS_(CORE_|FT_|FRAME_PARITY=)' | tr '\n' ' ' || true)"
 "$REPO"/docker/ros2/run.sh "
 $CORE_ENV VINS_DUMP_EVERY=${VINS_DUMP_EVERY:-20} ros2 run vins vins_node $C/$CFG > $C/vins.log 2>&1 &
 VINS=\$!
