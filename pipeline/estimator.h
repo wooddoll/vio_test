@@ -55,7 +55,23 @@ struct EstimatorOptions {
     int free_gauge = 2;
     int marg_sqrt = 1;
     int gauge_project = 3;  // FEJ projection (reports/eval_rpe.md gauge study, 2026-12-04)
-    // failure (M3: plain reset; M4 adds health)
+    // per-frame pose-only tracking (M4): landmarks fixed, IMU propagation as the prior
+    bool tracker = true;
+    int tracker_min_points = 15;
+    double po_sigma_rot = 0.001, po_sigma_rot_rate = 0.002;  // rad, rad/s since the keyframe (gyro is accurate short-term)
+    double po_sigma_pos = 0.02, po_sigma_pos_rate = 0.2;    // m, m/s since the keyframe
+    // health (adapter 1a gate, reports/E7.md; EuRoC MAV speeds, the ground-robot version uses wheels)
+    double probation_s = 8.0;       // output untrusted after every initialization
+    double probation_speed = 3.5;   // m/s, failure after probation_strikes keyframe solves above it (2.5 of the adapter gate
+                                    // flagged MH_03 re-initialized at a true 2.6 m/s, reports/E8.md M4)
+    int probation_strikes = 3;
+    double fail_speed = 4.0;        // m/s at a keyframe solve: failure
+    double jump_speed = 5.0;        // m/s between consecutive outputs, jump_strikes in a row: failure
+    int jump_strikes = 3;
+    int degraded_n = 3;             // failures within degraded_window s: degraded
+    double max_frame_gap = 0.5;     // s between frames: sensor gap, reset
+    double degraded_window = 30.0;
+    // hard state limits (any time)
     double max_speed = 10.0;  // m/s
     double max_bias_a = 1.0, max_bias_g = 0.5;
 };
@@ -77,6 +93,9 @@ struct EstFrameOut {
     bool initialized_now = false;
     int init_kind = 0;           // 1 dynamic, 2 static (with initialized_now)
     bool hold = false;           // zero-velocity hold in this frame
+    int health = 2;              // 0 normal, 1 probation, 2 initializing, 3 degraded
+    int po_used = 0, po_outliers = 0, po_status = -9;  // pose-only of this frame (-9: not run)
+    double po_rms = 0;
 };
 
 class Estimator {
@@ -106,6 +125,7 @@ private:
     void build_problem();
     bool preint_window();  // IMU factors between consecutive keyframes at the current biases
     bool propagate(double t, double R_wb[9], double p[3], double v[3]);
+    bool track_pose(const FrameObs &fo, double t, double R[9], double p[3], EstFrameOut *out);
     Pose body_of(int i) const;
     bool sane() const;
 
@@ -124,6 +144,12 @@ private:
     double Rg_[9];                      // INIT: gyro-integrated rotation (bias estimate bg_init_)
     float bg_init_[3] = {0, 0, 0};
     double t_last_ = -1.0, t_init_ = 0.0;
+    // health
+    int prob_strikes_ = 0, jump_strikes_ = 0;
+    double last_out_t_ = -1.0, last_out_p_[3] = {0, 0, 0};
+    std::vector<double> fail_times_;
+    bool health_check(double t, EstFrameOut *out);
+    char fail_why_[96] = {0};
     long frame_ = 0;
     // BA problem buffers
     std::vector<uint8_t> host_;

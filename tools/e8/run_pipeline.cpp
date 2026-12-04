@@ -200,7 +200,7 @@ int main(int argc, char **argv)
             r.marginalized = eo_out.marginalized ? 1 : 0;
             r.n_track = eo_out.n_track;
             for (int i = 0; i < 3; i++) r.p[i] = eo_out.p[i], r.v[i] = eo_out.v[i];
-            r.health = 0;
+            r.health = eo_out.health;
             out.stats(r);
             n_out++;
             continue;

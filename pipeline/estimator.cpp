@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "geom.h"
+#include "vio/pose_only.h"
 
 namespace vio {
 namespace pipe {
@@ -72,6 +73,9 @@ Pose Estimator::body_of(int i) const { return compose(km_.window()[i].T_wc, Tcb_
 
 void Estimator::reset(const char *why, double t)
 {
+    fail_times_.push_back(t);
+    prob_strikes_ = jump_strikes_ = 0;
+    last_out_t_ = -1.0;
     char buf[256];
     std::snprintf(buf, sizeof buf, "core backend: failure detected at %.6f (%s), reset\n", t, why);
     ev_.push_back(buf);
@@ -135,6 +139,54 @@ bool Estimator::propagate(double t, double R[9], double p[3], double v[3])
         v[a] = k.v[a] + Rdv[a] - G[a] * dt;
         p[a] = Tb.p[a] + k.v[a] * dt - 0.5 * G[a] * dt * dt + Rdp[a];
     }
+    return true;
+}
+
+// Pose-only refinement of the propagated pose (R, p in/out) from the tracked landmarks.
+// Returns true when the result was taken.
+bool Estimator::track_pose(const FrameObs &fo, double t, double R[9], double p[3], EstFrameOut *out)
+{
+    const auto &L = km_.landmarks();
+    std::vector<float> X, Y, Z, u, v;
+    for (const auto &o : fo.obs) {
+        auto it = L.find(o.id);
+        if (it == L.end()) continue;
+        X.push_back(it->second.X[0]), Y.push_back(it->second.X[1]), Z.push_back(it->second.X[2]);
+        u.push_back(o.u), v.push_back(o.v);
+    }
+    if ((int)X.size() < o_.tracker_min_points) return false;
+    const double dt = std::max(0.0, t - km_.window().back().t);
+    const double sr = o_.po_sigma_rot + o_.po_sigma_rot_rate * dt, sp = o_.po_sigma_pos + o_.po_sigma_pos_rate * dt;
+    PoPrior pr;
+    std::memset(&pr, 0, sizeof pr);
+    pr.use = 1;
+    for (int i = 0; i < 9; i++) pr.R[i] = (float)R[i];
+    for (int i = 0; i < 3; i++) pr.p[i] = (float)p[i];
+    for (int i = 0; i < 3; i++) pr.H[7 * i] = (float)(1.0 / (sr * sr)), pr.H[7 * (i + 3)] = (float)(1.0 / (sp * sp));
+    float Rf[9], pf[3];
+    std::memcpy(Rf, pr.R, sizeof Rf);
+    std::memcpy(pf, pr.p, sizeof pf);
+    PoOptions po;
+    vio_po_default_options(&po);
+    PoReport rep;
+    VioArena arena;
+    vio_arena_init(&arena, mem_.data(), mem_.size());
+    const int st = vio_pose_only(&cam_, R_bc_f_, p_bc_f_, (int)X.size(), X.data(), Y.data(), Z.data(), u.data(), v.data(), &pr, Rf, pf,
+                                 nullptr, &arena, &po, &rep);
+    out->po_status = st, out->po_used = rep.used, out->po_outliers = rep.outliers, out->po_rms = rep.final_rms;
+    if (st != 0 || rep.used - rep.outliers < o_.tracker_min_points) return false;
+    // reject a result far from the prediction (5 sigma): a wrong solution is worse than the IMU
+    double Rd[9], Rp[9], w[3];
+    for (int i = 0; i < 9; i++) Rd[i] = Rf[i];
+    g3::mtm(R, Rd, Rp);
+    g3::log_so3(Rp, w);
+    const double dp[3] = {pf[0] - p[0], pf[1] - p[1], pf[2] - p[2]};
+    if (g3::norm(w) > 5 * sr || g3::norm(dp) > 5 * sp) {
+        out->po_status = -10;
+        return false;
+    }
+    for (int i = 0; i < 9; i++) R[i] = Rf[i];
+    for (int i = 0; i < 3; i++) p[i] = pf[i];
     return true;
 }
 
@@ -532,11 +584,54 @@ bool Estimator::try_init(double t)
     return true;
 }
 
+// Health rules on the output of this frame (out->p) and, at keyframes, the solved state.
+// Returns false when the frame is a failure (the caller resets).
+bool Estimator::health_check(double t, EstFrameOut *out)
+{
+    const bool probation = t - t_init_ < o_.probation_s;
+    if (out->is_kf && !ks_.empty()) {
+        const double sp = g3::norm(ks_.back().v);
+        if (sp > o_.fail_speed) {
+            std::snprintf(fail_why_, sizeof fail_why_, "speed %.1f m/s", sp);
+            return false;
+        }
+        prob_strikes_ = probation && sp > o_.probation_speed ? prob_strikes_ + 1 : 0;
+        if (prob_strikes_ >= o_.probation_strikes) {
+            std::snprintf(fail_why_, sizeof fail_why_, "probation speed %.1f m/s", sp);
+            return false;
+        }
+    }
+    if (last_out_t_ > 0 && t > last_out_t_) {
+        const double d[3] = {out->p[0] - last_out_p_[0], out->p[1] - last_out_p_[1], out->p[2] - last_out_p_[2]};
+        const double step = g3::norm(d) / (t - last_out_t_);
+        jump_strikes_ = step > o_.jump_speed ? jump_strikes_ + 1 : 0;
+        if (jump_strikes_ >= o_.jump_strikes) {
+            std::snprintf(fail_why_, sizeof fail_why_, "position jump %.1f m/s", step);
+            return false;
+        }
+    }
+    last_out_t_ = t;
+    std::memcpy(last_out_p_, out->p, sizeof last_out_p_);
+    int recent = 0;
+    for (double ft : fail_times_) recent += (t - ft < o_.degraded_window) ? 1 : 0;
+    out->health = recent >= o_.degraded_n ? 3 : (probation ? 1 : 0);
+    return true;
+}
+
 void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out)
 {
     *out = EstFrameOut();
     out->t = t;
     frame_++;
+    if (st_ == EstState::VIO && t_last_ > 0 && t - t_last_ > o_.max_frame_gap) {
+        char why[96];
+        std::snprintf(why, sizeof why, "sensor gap %.2f s", t - t_last_);
+        reset(why, t);
+        out->reset = true;
+        fe_ = Frontend(cam_, T_bc_, o_.fe);  // tracks across a gap are not trusted
+        prev_uv_.clear();
+        still_since_ = hold_since_ = -1.0;
+    }
     for (const auto &s : imu) ih_.add(s);
     float bg_fe[3];
     std::memcpy(bg_fe, st_ == EstState::VIO && !ks_.empty() ? ks_.back().bg : bg_init_, sizeof bg_fe);
@@ -577,6 +672,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
         try_static_init(t, fo)) {
         out->initialized_now = true;
         out->init_kind = 2;
+        out->health = 1;
         const Pose Tw = body_of(0);
         quat_of(Tw.R, out->q_wb);
         std::memcpy(out->p, Tw.p, sizeof out->p);
@@ -606,6 +702,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
             if ((int)km_.window().size() == o_.kf.window && ih_.covers(km_.window().front().t, t) && try_init(t)) {
                 out->initialized_now = true;
                 out->init_kind = 1;
+                out->health = 1;
                 const Pose Tw = body_of((int)km_.window().size() - 1);
                 quat_of(Tw.R, out->q_wb);
                 std::memcpy(out->p, Tw.p, sizeof out->p);
@@ -635,6 +732,7 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
                 std::memcpy(out->p, Tw.p, sizeof out->p);
                 out->have_pose = true;
                 out->hold = true;
+                out->health = t - t_init_ < o_.probation_s ? 1 : 0;
                 ih_.prune_before(km_.window().front().t - 0.05);
             }
             out->n_landmarks = (int)km_.landmarks().size();
@@ -645,6 +743,12 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
             reset("propagation", t);
             out->reset = true;
         } else {
+            // the pose-only result is for the output only: keyframes start from the IMU
+            // propagation as in M3, so the tracker cannot inject its errors into the window
+            double Ro[9], po_p[3];
+            std::memcpy(Ro, R, sizeof Ro);
+            std::memcpy(po_p, p, sizeof po_p);
+            const bool po_ok = o_.tracker && track_pose(fo, t, Ro, po_p, out);
             Pose Tb;
             std::memcpy(Tb.R, R, sizeof R);
             std::memcpy(Tb.p, p, sizeof p);
@@ -685,11 +789,20 @@ void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSampl
                 }
             }
             if (!out->reset) {
+                if (po_ok && !out->is_kf) {
+                    std::memcpy(R, Ro, sizeof Ro);
+                    std::memcpy(p, po_p, sizeof po_p);
+                }
                 quat_of(R, out->q_wb);
                 std::memcpy(out->p, p, sizeof out->p);
                 std::memcpy(out->v, v, sizeof out->v);
-                out->have_pose = true;
-                ih_.prune_before(km_.window().front().t - 0.05);
+                if (!health_check(t, out)) {
+                    reset(fail_why_, t);
+                    out->reset = true;
+                } else {
+                    out->have_pose = true;
+                    ih_.prune_before(km_.window().front().t - 0.05);
+                }
             }
         }
     }

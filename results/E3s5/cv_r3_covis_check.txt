@@ -1,0 +1,29 @@
+results/E3s5/cv_r3_1/MH_01_easy/: judged 227 (no GT 8, short baseline 1), epipolar px p50 3.93 p90 17.75 p99 66.19, wrong (> 3 px) 131 (57.7%), time since the map keyframe p50 16.7 s max 148.5 s
+results/E3s5/cv_r3_1/MH_05_difficult/: judged 106 (no GT 5, short baseline 4), epipolar px p50 3.34 p90 23.19 p99 67.62, wrong (> 3 px) 57 (53.8%), time since the map keyframe p50 15.2 s max 104.3 s
+results/E3s5/cv_r3_1/V1_01_easy/: judged 311 (no GT 0, short baseline 0), epipolar px p50 2.77 p90 13.03 p99 27.87, wrong (> 3 px) 145 (46.6%), time since the map keyframe p50 26.8 s max 129.4 s
+results/E3s5/cv_r3_1/V1_02_medium/: judged 169 (no GT 1, short baseline 0), epipolar px p50 7.99 p90 26.07 p99 47.00, wrong (> 3 px) 134 (79.3%), time since the map keyframe p50 13.5 s max 73.0 s
+results/E3s5/cv_r3_1/V2_01_easy/: judged 109 (no GT 1, short baseline 0), epipolar px p50 3.56 p90 10.01 p99 37.19, wrong (> 3 px) 64 (58.7%), time since the map keyframe p50 6.8 s max 97.2 s
+results/E3s5/cv_r3_1/V2_02_medium/: judged 351 (no GT 2, short baseline 0), epipolar px p50 3.85 p90 10.84 p99 49.94, wrong (> 3 px) 209 (59.5%), time since the map keyframe p50 17.8 s max 100.2 s
+results/E3s5/cv_r3_1/V2_03_difficult/: judged 118 (no GT 0, short baseline 0), epipolar px p50 4.87 p90 22.96 p99 56.46, wrong (> 3 px) 85 (72.0%), time since the map keyframe p50 23.1 s max 103.5 s
+results/E3s5/cv_r3_2/MH_01_easy/: judged 241 (no GT 13, short baseline 7), epipolar px p50 4.65 p90 16.35 p99 63.68, wrong (> 3 px) 140 (58.1%), time since the map keyframe p50 27.0 s max 177.0 s
+results/E3s5/cv_r3_2/MH_05_difficult/: judged 67 (no GT 9, short baseline 0), epipolar px p50 4.42 p90 15.92 p99 37.77, wrong (> 3 px) 37 (55.2%), time since the map keyframe p50 22.9 s max 106.0 s
+results/E3s5/cv_r3_2/V1_01_easy/: judged 207 (no GT 0, short baseline 0), epipolar px p50 3.00 p90 19.04 p99 34.43, wrong (> 3 px) 105 (50.7%), time since the map keyframe p50 34.0 s max 129.2 s
+results/E3s5/cv_r3_2/V1_02_medium/: judged 73 (no GT 0, short baseline 0), epipolar px p50 5.89 p90 19.34 p99 123.20, wrong (> 3 px) 55 (75.3%), time since the map keyframe p50 8.0 s max 73.9 s
+results/E3s5/cv_r3_2/V2_01_easy/: judged 102 (no GT 0, short baseline 0), epipolar px p50 3.01 p90 10.46 p99 61.74, wrong (> 3 px) 52 (51.0%), time since the map keyframe p50 6.6 s max 90.9 s
+results/E3s5/cv_r3_2/V2_02_medium/: judged 279 (no GT 0, short baseline 0), epipolar px p50 3.98 p90 13.70 p99 94.76, wrong (> 3 px) 164 (58.8%), time since the map keyframe p50 14.2 s max 101.1 s
+results/E3s5/cv_r3_2/V2_03_difficult/: judged 100 (no GT 0, short baseline 0), epipolar px p50 4.78 p90 25.64 p99 95.26, wrong (> 3 px) 70 (70.0%), time since the map keyframe p50 20.9 s max 93.0 s
+total: judged 2460, wrong 1448 (58.86%)
+results/E3s5/cv_r3_1/MH_01_easy/ covis stats: 1800 solves, map 98 kf 10705 pts, map points used 4.3 / solve (4.12 kf), assoc 747 confirmed 229 rejected 305
+results/E3s5/cv_r3_1/MH_05_difficult/ covis stats: 1000 solves, map 700 kf 59580 pts, map points used 2.5 / solve (2.31 kf), assoc 360 confirmed 94 rejected 174
+results/E3s5/cv_r3_1/V1_01_easy/ covis stats: 1200 solves, map 973 kf 89456 pts, map points used 4.8 / solve (4.31 kf), assoc 730 confirmed 269 rejected 201
+results/E3s5/cv_r3_1/V1_02_medium/ covis stats: 800 solves, map 774 kf 43296 pts, map points used 3.3 / solve (3.02 kf), assoc 737 confirmed 170 rejected 301
+results/E3s5/cv_r3_1/V2_01_easy/ covis stats: 1000 solves, map 759 kf 69693 pts, map points used 2.6 / solve (2.46 kf), assoc 322 confirmed 108 rejected 116
+results/E3s5/cv_r3_1/V2_02_medium/ covis stats: 1000 solves, map 954 kf 54322 pts, map points used 3.7 / solve (3.48 kf), assoc 1388 confirmed 255 rejected 629
+results/E3s5/cv_r3_1/V2_03_difficult/ covis stats: 800 solves, map 793 kf 22427 pts, map points used 2.1 / solve (2.04 kf), assoc 792 confirmed 110 rejected 436
+results/E3s5/cv_r3_2/MH_01_easy/ covis stats: 1600 solves, map 1020 kf 96575 pts, map points used 5.2 / solve (5.02 kf), assoc 858 confirmed 254 rejected 399
+results/E3s5/cv_r3_2/MH_05_difficult/ covis stats: 800 solves, map 565 kf 43875 pts, map points used 1.6 / solve (1.59 kf), assoc 275 confirmed 57 rejected 144
+results/E3s5/cv_r3_2/V1_01_easy/ covis stats: 1000 solves, map 818 kf 70443 pts, map points used 4.3 / solve (3.87 kf), assoc 551 confirmed 172 rejected 188
+results/E3s5/cv_r3_2/V1_02_medium/ covis stats: 400 solves, map 392 kf 16564 pts, map points used 1.8 / solve (1.51 kf), assoc 297 confirmed 51 rejected 165
+results/E3s5/cv_r3_2/V2_01_easy/ covis stats: 1000 solves, map 771 kf 69311 pts, map points used 2.6 / solve (2.54 kf), assoc 365 confirmed 102 rejected 119
+results/E3s5/cv_r3_2/V2_02_medium/ covis stats: 1000 solves, map 952 kf 53236 pts, map points used 3.8 / solve (3.56 kf), assoc 1316 confirmed 250 rejected 627
+results/E3s5/cv_r3_2/V2_03_difficult/ covis stats: 800 solves, map 794 kf 22106 pts, map points used 1.8 / solve (1.73 kf), assoc 815 confirmed 99 rejected 449
