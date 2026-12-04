@@ -25,6 +25,8 @@ typedef enum VioPhase {
     VIO_PHASE_RELOC_SEARCH,
     VIO_PHASE_RELOC_PNP,
     VIO_PHASE_POSE_GRAPH,
+    VIO_PHASE_TSDF,         /* local mapping: depth integration into the TSDF */
+    VIO_PHASE_ESDF,         /* local mapping: z-band projection, 2D distance transform, costmap */
     VIO_PHASE_COUNT
 } VioPhase;
 

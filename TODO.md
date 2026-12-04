@@ -195,8 +195,10 @@ VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분
   - **2단계 (2D z-band 투영 + 2D ESDF):** 로봇 차체 높이 대역($z \in [z_{\min}, z_{\max}]$)을 2D occupancy 격자(예: `128×128`, 5 cm 해상도 = 6.4 m × 6.4 m)로 투영한 뒤 Separable 1D EDT(Felzenszwalb-Huttenlocher) 또는 2D Chamfer/Fast Sweeping으로 2D ESDF 산출.
   - **3D ESDF 확장(필요 시):** 우선순위 큐 기반 Wavefront 대신 3D Chamfer/Fast Sweeping 또는 3-pass Separable 1D EDT 비교.
 - **할 일:**
-  - [ ] 공개 RGB-D 데이터셋(TUM RGB-D / ICL-NUIM 등, GT pose 사용)으로 Projective TSDF → 2D z-band ESDF 프로토타입 작성
-  - [ ] 2D EDT(정확) vs 2D Chamfer/Fast Sweeping(근사) 거리 오차·연산 수·작업 메모리 비교
+  - [x] 1차 구현 + 합성 검증(`reports/mapping.md`): `vio/tsdf.h`(블록 풀 + 해시, 투영 갱신, 실루엣 건너뛰기, 끝점 hits, 축출), `vio/esdf2d.h`(z-band, 정확 EDT, Chamfer, Nav2 costmap). 합성 방: 장애물 구멍 0/552, trunc 밖 오탐 0, ESDF 오차 5 mm
+  - [ ] 실데이터 프로토타입: TUM RGB-D 대신 OpenLORIS D435i 정렬 깊이 + GT pose(지상 로봇, 변환기에 깊이 출력 추가)
+  - [x] 2D EDT(정확) vs Chamfer 3×3/5×5: 과대추정 평균 4.6/1.1%, 최대 8.2/2.7%. 128×128 정확 EDT mul 98 k + add 340 k + div 91 k
+  - [ ] Fast Sweeping 비교
   - [ ] block 크기(`8³` vs `16³`) 및 truncation 거리/해상도별 메모리·정확도 트레이드오프 측정
 
 ### 실내 지상 로봇 VIO 확장 (E3/E4 이후 옵션 트랙)

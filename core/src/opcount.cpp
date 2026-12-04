@@ -24,6 +24,6 @@ extern "C" const char *vio_phase_name(int p)
     static const char *names[VIO_PHASE_COUNT] = {
         "none", "frontend_track", "pose_only", "depth_filter", "ba_linearize", "ba_schur",
         "ba_solve", "ba_backsub", "ba_eval", "imu_preint", "ba_imu", "ba_prior", "marginalize", "msckf_update", "reloc_search",
-        "reloc_pnp", "pose_graph"};
+        "reloc_pnp", "pose_graph", "tsdf", "esdf"};
     return (p >= 0 && p < VIO_PHASE_COUNT) ? names[p] : "?";
 }
