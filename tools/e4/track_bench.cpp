@@ -30,6 +30,7 @@
 #include "../../frontend/klt_tracker.h"
 #include "vio/camera.h"
 #include "vio/frontend.h"
+#include "vio/ransac2pt.h"
 
 namespace {
 
@@ -150,7 +151,7 @@ int main(int argc, char **argv)
 {
     std::map<std::string, std::string> a = {{"--pred", "gyro"}, {"--fb", "1"}, {"--lut", "1"}, {"--detector", "gftt"},
                                             {"--bias", "gt"}, {"--max-frames", "0"}, {"--dataset", "euroc"},
-                                            {"--uzh-config", "configs/uzhfpv/vins"}};
+                                            {"--uzh-config", "configs/uzhfpv/vins"}, {"--r2", "0"}};
     for (int i = 1; i + 1 < argc; i += 2) a[argv[i]] = argv[i + 1];
     if (!a.count("--seq")) {
         std::fprintf(stderr, "usage: track_bench --seq DIR --dataset euroc|uzh [--pred none|cv|gyro] ...\n");
@@ -210,6 +211,7 @@ int main(int argc, char **argv)
 
     std::vector<int> died;
     long n_frames = 0, sum_tracks = 0, sum_in = 0, sum_fail = 0, sum_fb = 0, sum_border = 0, sum_det = 0, sum_lk = 0;
+    long sum_r2 = 0, r2_frames = 0, r2_rot = 0;
     long epi_n = 0, epi_out1 = 0, epi_out2 = 0, epi_out5 = 0, pred_n = 0, pred_ok = 0, low_frames = 0;
     std::vector<double> epi_err;
     double prev_t = -1.0;
@@ -228,6 +230,8 @@ int main(int argc, char **argv)
         const auto &prv = trk.prev_points();
         const auto &age = trk.ages();
         int frame_pred_ok = 0;
+        float Rc[9];
+        bool have_rc = false;
         if (pred == "cv") {
             for (size_t i = 0; i < cur.size(); i++)
                 if (age[i] > 1) start[i] = cur[i] + (cur[i] - prv[i]);
@@ -246,9 +250,10 @@ int main(int argc, char **argv)
             Pose gp;
             if (a["--bias"] == "gt" && gt_at(gt, prev_t, &gp))
                 for (int i = 0; i < 3; i++) bg[i] = static_cast<float>(gp.bg[i]);
-            float Rb[9], Rc[9];
+            float Rb[9];
             if (vio_gyro_rotation((int)ts.size(), ts.data(), (const float(*)[3])ws.data(), bg, (float)(t - prev_t), Rb)) {
                 vio_cam_rotation(Rb, Rbc, Rc);
+                have_rc = true;
                 const int n = static_cast<int>(cur.size());
                 std::vector<float> u0(n), v0(n), u1(n), v1(n);
                 std::vector<unsigned char> ok(n);
@@ -264,6 +269,38 @@ int main(int argc, char **argv)
         }
         vio::KltFrameStats st;
         trk.process(img, pred == "none" ? nullptr : &start, &st, &died);
+        // gyro-compensated 2-point RANSAC on the continued tracks (needs the gyro rotation)
+        int frame_r2 = 0;
+        if (a["--r2"] == "1" && have_rc) {
+            const auto &P = trk.points(), &Q = trk.prev_points();
+            const auto &A = trk.ages();
+            std::vector<int> idx;
+            std::vector<float> b0, b1;
+            for (size_t i = 0; i < P.size(); i++) {
+                if (A[i] < 2) continue;
+                float f0[3], f1[3];
+                const float q0[2] = {Q[i].x, Q[i].y}, q1[2] = {P[i].x, P[i].y};
+                if (!vio_cam_unproject(&cam, q0, f0) || !vio_cam_unproject(&cam, q1, f1)) continue;
+                idx.push_back((int)i);
+                b0.insert(b0.end(), f0, f0 + 3);
+                b1.insert(b1.end(), f1, f1 + 3);
+            }
+            R2Options ro;
+            vio_r2_default_options(&ro, cam.fx);
+            ro.seed = 12345u + (unsigned)k;
+            std::vector<unsigned char> inl(idx.size());
+            float tdir[3];
+            R2Report rr;
+            if (idx.size() >= 8 && vio_ransac_2pt((int)idx.size(), (const float(*)[3])b0.data(), (const float(*)[3])b1.data(),
+                                                  Rc, inl.data(), tdir, &ro, &rr) == 0) {
+                std::vector<unsigned char> keep(P.size(), 1);
+                for (size_t j = 0; j < idx.size(); j++) keep[idx[j]] = inl[j];
+                frame_r2 = trk.reject(keep, &died);
+                sum_r2 += frame_r2;
+                r2_frames++;
+                r2_rot += rr.rotation_only;
+            }
+        }
         // epipolar check of continued tracks against the GT relative pose
         Pose g0, g1;
         int fe = 0, fo2 = 0;
@@ -323,12 +360,12 @@ int main(int argc, char **argv)
     std::printf("frames=%ld tracks_per_frame=%.1f track_len_mean=%.2f track_len_p50=%.0f track_len_p90=%.0f "
                 "len_ge10=%.3f lost_per_frame=%.2f lk_fail=%.4f fb_reject=%.4f border=%.4f new_per_frame=%.2f "
                 "low_frames=%ld epi_n=%ld epi_med_px=%.3f epi_gt1=%.4f epi_gt2=%.4f epi_gt5=%.4f pred_ok=%.3f "
-                "lk_points_per_frame=%.1f\n",
+                "lk_points_per_frame=%.1f r2_reject=%.4f r2_rot_frames=%.3f\n",
                 n_frames, double(sum_tracks) / n_frames, mean_len, pct(died, 0.5), pct(died, 0.9),
                 died.empty() ? 0.0 : double(ge10) / died.size(), double(sum_fail + sum_fb + sum_border) / n_frames,
                 sum_fail / fin, sum_fb / fin, sum_border / fin, double(sum_det) / n_frames, low_frames, epi_n, med,
                 epi_n ? double(epi_out1) / epi_n : 0.0, epi_n ? double(epi_out2) / epi_n : 0.0,
                 epi_n ? double(epi_out5) / epi_n : 0.0, pred_n ? double(pred_ok) / pred_n : 0.0,
-                double(sum_lk) / n_frames);
+                double(sum_lk) / n_frames, sum_r2 / fin, r2_frames ? double(r2_rot) / r2_frames : 0.0);
     return 0;
 }

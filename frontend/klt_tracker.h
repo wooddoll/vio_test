@@ -59,6 +59,10 @@ public:
     void process(const cv::Mat &img, const std::vector<cv::Point2f> *start, KltFrameStats *st,
                  std::vector<int> *died);
 
+    // Drop the tracks with keep[i] == 0 (e.g. epipolar outliers); their lengths go to died.
+    // Returns the number removed.
+    int reject(const std::vector<unsigned char> &keep, std::vector<int> *died);
+
 private:
     void detect(const cv::Mat &img, KltFrameStats *st);
 

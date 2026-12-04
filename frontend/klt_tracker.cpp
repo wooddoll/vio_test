@@ -74,6 +74,23 @@ void KltTracker::process(const cv::Mat &img, const std::vector<cv::Point2f> *sta
     pyr_prev_.swap(pyr);
 }
 
+int KltTracker::reject(const std::vector<unsigned char> &keep, std::vector<int> *died)
+{
+    size_t j = 0;
+    int removed = 0;
+    for (size_t i = 0; i < pts_.size(); i++) {
+        if (i < keep.size() && !keep[i]) {
+            if (died) died->push_back(age_[i]);
+            removed++;
+            continue;
+        }
+        pts_[j] = pts_[i], prev_[j] = prev_[i], ids_[j] = ids_[i], age_[j] = age_[i];
+        j++;
+    }
+    pts_.resize(j), prev_.resize(j), ids_.resize(j), age_.resize(j);
+    return removed;
+}
+
 void KltTracker::detect(const cv::Mat &img, KltFrameStats *st)
 {
     const int C = opt_.grid_cols, R = opt_.grid_rows;
