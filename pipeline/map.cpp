@@ -143,6 +143,8 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
     g3::log_so3(Rr, w);
     const double dp[3] = {pw[0] - T.p[0], pw[1] - T.p[1], pw[2] - T.p[2]};
     st->dp = g3::norm(dp), st->drot_deg = g3::norm(w) * 180.0 / M_PI;
+    for (int i = 0; i < 9; i++) st->R_wc[i] = Rd[i];
+    for (int i = 0; i < 3; i++) st->p_wc[i] = pw[i];
     if (st->dp > o.max_dp || st->drot_deg > o.max_drot_deg) {
         st->reject = 3;
         return;

@@ -63,6 +63,10 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_MAP_ORIENT")) o_.map.oriented = std::atoi(e) != 0;
     if (const char *e = std::getenv("E8_MAP_V2")) o_.map.v2 = std::atoi(e) != 0;
     if (o_.map.v2) o_.map.oriented = true;
+    if (const char *e = std::getenv("E8_MAP_MODE")) o_.map.mode = std::atoi(e);
+    if (const char *e = std::getenv("E8_MAP_MINAGE")) o_.map.min_age_s = std::atof(e);
+    if (const char *e = std::getenv("E8_MAPCORR"))  // experiments: agree m, agree deg, agree s, step m, step deg
+        std::sscanf(e, "%lf,%lf,%lf,%lf,%lf", &o_.map.agree_dp, &o_.map.agree_drot_deg, &o_.map.agree_s, &o_.map.step_m, &o_.map.step_deg);
     if (const char *e = std::getenv("E8_MAPOPT"))  // experiments: search px, max Hamming, ratio, PnP threshold px
         std::sscanf(e, "%f,%d,%f,%f,%d,%f", &o_.map.search_px, &o_.map.max_hamming, &o_.map.ratio, &o_.map.pnp_thr_px,
                     &o_.map.pnp_min_inliers, &o_.map.min_inlier_ratio);
@@ -101,6 +105,10 @@ void Estimator::reset(const char *why, double t)
     feat_.clear();
     orbfeat_.clear();
     mobs_.clear();
+    have_corr_ = false;  // the map is gone with the world frame
+    have_raw_p_ = false;
+    corr_ = corr_target_ = corr_last_ = Corr();
+    corr_last_t_ = -1e9;
     have_prior_ = false;
     g3::eye(Rg_);
     n_resets_++;
@@ -486,8 +494,10 @@ void Estimator::map_step(EstFrameOut *out)
     }
     if (links.empty()) return;
     n_assoc_ok_++;
+    if (o_.map.mode == 1) corr_update(W.back().t, st);
     for (const auto &l : links) {
-        if (o_.map.v2) {  // an observation of the map point in this keyframe only
+        if (o_.map.mode == 1) {
+        } else if (o_.map.v2) {  // an observation of the map point in this keyframe only
             for (const auto &x : ft->second)
                 if (x.id == l.first) mobs_[W.back().index].push_back({l.second, x.x, x.y});
         } else {
@@ -510,14 +520,83 @@ void Estimator::map_step(EstFrameOut *out)
     ev_.push_back(b);
 }
 
+void Estimator::corr_update(double t, const AssocStats &st)
+{
+    // world transform taking the raw (VIO) camera pose of the newest keyframe onto the PnP pose
+    const Pose &T = km_.window().back().T_wc;
+    double Rd[9];
+    g3::mmt(st.R_wc, T.R, Rd);  // R_pnp R_raw^T
+    Corr c;
+    c.yaw = std::atan2(Rd[3], Rd[0]);
+    const double cy = std::cos(c.yaw), sy = std::sin(c.yaw);
+    c.t[0] = st.p_wc[0] - (cy * T.p[0] - sy * T.p[1]);
+    c.t[1] = st.p_wc[1] - (sy * T.p[0] + cy * T.p[1]);
+    c.t[2] = st.p_wc[2] - T.p[2];
+    const double dyaw = std::remainder(c.yaw - corr_last_.yaw, 2 * M_PI) * 180.0 / M_PI;
+    const double dt[3] = {c.t[0] - corr_last_.t[0], c.t[1] - corr_last_.t[1], c.t[2] - corr_last_.t[2]};
+    const bool agree = t - corr_last_t_ < o_.map.agree_s && std::abs(dyaw) < o_.map.agree_drot_deg && g3::norm(dt) < o_.map.agree_dp;
+    char b[220];
+    if (agree) {  // two independent accepted PnP poses say the same: the target is their mean
+        corr_target_.yaw = corr_last_.yaw + 0.5 * std::remainder(c.yaw - corr_last_.yaw, 2 * M_PI);
+        for (int a = 0; a < 3; a++) corr_target_.t[a] = 0.5 * (c.t[a] + corr_last_.t[a]);
+        if (!have_corr_) corr_ = Corr();  // start from the identity (the raw output) and walk to the target
+        have_corr_ = true;
+        n_corr_set_++;
+        std::snprintf(b, sizeof b, "estimator: map correction at %.6f: yaw %.3f deg t %.3f %.3f %.3f\n", t, corr_target_.yaw * 180.0 / M_PI,
+                      corr_target_.t[0], corr_target_.t[1], corr_target_.t[2]);
+    } else {
+        if (t - corr_last_t_ < o_.map.agree_s) n_corr_disagree_++;
+        std::snprintf(b, sizeof b, "estimator: map correction pending at %.6f: yaw %.3f deg t %.3f %.3f %.3f (dyaw %.2f dt %.3f)\n", t,
+                      c.yaw * 180.0 / M_PI, c.t[0], c.t[1], c.t[2], dyaw, g3::norm(dt));
+    }
+    ev_.push_back(b);
+    corr_last_ = c;
+    corr_last_t_ = t;
+}
+
+void Estimator::corr_apply(EstFrameOut *out)
+{
+    if (!out->have_pose) return;
+    double ds = 0;  // distance travelled since the previous output (raw)
+    if (have_raw_p_) {
+        const double dp[3] = {out->p[0] - raw_p_[0], out->p[1] - raw_p_[1], out->p[2] - raw_p_[2]};
+        ds = std::min(g3::norm(dp), 1.0);
+    }
+    std::memcpy(raw_p_, out->p, sizeof raw_p_);
+    have_raw_p_ = true;
+    if (!have_corr_) return;
+    // walk toward the target at most step_m / step_deg per m travelled
+    const double dyaw = std::remainder(corr_target_.yaw - corr_.yaw, 2 * M_PI);
+    const double my = o_.map.step_deg * M_PI / 180.0 * ds;
+    corr_.yaw += std::max(-my, std::min(my, dyaw));
+    double d[3] = {corr_target_.t[0] - corr_.t[0], corr_target_.t[1] - corr_.t[1], corr_target_.t[2] - corr_.t[2]};
+    const double n = g3::norm(d), mstep = o_.map.step_m * ds, k = n > mstep ? mstep / n : 1.0;
+    for (int a = 0; a < 3; a++) corr_.t[a] += k * d[a];
+    const double cy = std::cos(corr_.yaw), sy = std::sin(corr_.yaw);
+    {  // q = qz(yaw) * q
+        const double cw = std::cos(0.5 * corr_.yaw), sz = std::sin(0.5 * corr_.yaw);
+        const double w = out->q_wb[0], x = out->q_wb[1], y = out->q_wb[2], z = out->q_wb[3];
+        out->q_wb[0] = cw * w - sz * z;
+        out->q_wb[1] = cw * x - sz * y;
+        out->q_wb[2] = cw * y + sz * x;
+        out->q_wb[3] = cw * z + sz * w;
+    }
+    const double p[3] = {out->p[0], out->p[1], out->p[2]}, v[3] = {out->v[0], out->v[1], out->v[2]};
+    out->p[0] = cy * p[0] - sy * p[1] + corr_.t[0];
+    out->p[1] = sy * p[0] + cy * p[1] + corr_.t[1];
+    out->p[2] = p[2] + corr_.t[2];
+    out->v[0] = cy * v[0] - sy * v[1];
+    out->v[1] = sy * v[0] + cy * v[1];
+}
+
 std::string Estimator::map_summary() const
 {
-    char b[300];
+    char b[400];
     std::snprintf(b, sizeof b,
                   "map %s: %zu keyframes %zu points, association attempts %ld accepted %ld (rejected: few matches %ld, pnp %ld, drift bound %ld), "
-                  "links %ld dropped %ld, solves with map %ld (mean %.1f map points)",
+                  "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
-                  n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0);
+                  n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_);
     return b;
 }
 
@@ -984,6 +1063,12 @@ bool Estimator::health_check(double t, EstFrameOut *out)
 }
 
 void Estimator::process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out)
+{
+    process_(img, t, imu, out);
+    if (o_.map.mode == 1) corr_apply(out);
+}
+
+void Estimator::process_(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out)
 {
     img_ = &img;
     *out = EstFrameOut();

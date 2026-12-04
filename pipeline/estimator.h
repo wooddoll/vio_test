@@ -127,6 +127,9 @@ private:
         float ba[3], bg[3];
     };
     void reset(const char *why, double t);
+    void process_(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out);
+    void corr_update(double t, const AssocStats &st);  // map mode 1: target correction from an accepted PnP pose
+    void corr_apply(EstFrameOut *out);                 // map mode 1: rate-limited correction of the output
     bool try_init(double t);
     bool try_static_init(double t, const FrameObs &fo);
     bool imu_still(double t, double window, double *acc_std, double *gyr_std, double ma[3], double mg[3]) const;
@@ -199,6 +202,16 @@ private:
     int nmap_ = 0;                                        // map keyframes in the current problem
     long n_assoc_try_ = 0, n_assoc_ok_ = 0, n_assoc_links_ = 0, n_assoc_drop_ = 0, n_map_solves_ = 0, sum_map_pts_ = 0;
     long rej_[4] = {0, 0, 0, 0};
+    // map mode 1 output correction: p_map = Rz(yaw) p_raw + t
+    struct Corr {
+        double yaw = 0, t[3] = {0, 0, 0};
+    };
+    Corr corr_, corr_target_, corr_last_;
+    bool have_corr_ = false;
+    bool have_raw_p_ = false;
+    double raw_p_[3] = {0, 0, 0};  // previous raw output position (distance travelled)
+    double corr_last_t_ = -1e9;
+    long n_corr_set_ = 0, n_corr_disagree_ = 0;
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still
     std::unordered_map<int, std::pair<float, float>> prev_uv_;
