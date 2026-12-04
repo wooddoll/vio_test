@@ -298,6 +298,20 @@ VIO 코어와 인터페이스가 `(pose, depth) → 2D ESDF / costmap`으로 분
   - [ ] E3 최적화기에 옵션 factor 확장점 반영: **ZUPT**(정지 시 $v=0$ soft prior + 키프레임/BA 중단), **평면 주행 soft prior**(z/roll/pitch 약한 공분산), **wheel odom preintegration factor**, **depth factor**
   - [ ] 단안+IMU 기본선 대비 옵션 factor 조합별 ATE·스케일 오차·연산량 변화 비교
 
+### Sparse Stereo VIO 옵션 확장 (착탈식, 단안 코어 비침습)
+
+기존 벤치마크(EuRoC, UZH-FPV, OpenLORIS)가 모두 스테레오를 제공하므로, 단안 코어를 완성한 뒤 **켜고 끄기 쉬운 착탈식 옵션**으로 확장한다. (Dense Stereo는 SP250 연산·DDR 부담과 흰 벽 구멍 한계로 TSDF용으로는 제외하고, 로컬 매핑은 ToF/RGB-D 깊이에 맡긴다.)
+
+- **비침습 설계 원칙:**
+  - `BaState`(`nv=99`), IMU preintegration, Marginalization(`BaPrior`/QR), `LDLᵀ` 솔버, E5/E7/로컬 매핑은 **변경 없음**.
+  - `BaProblem`에 `const uint8_t *obs_cam`(`NULL`이면 기존 단안과 동일) 및 고정 extrinsic `(R_rl, t_rl)`만 추가.
+  - 동일 키프레임 좌→우 관측(`obs_kf == host`, `cam == 1`)은 포즈에 무관하고 역깊이 $\rho_p$에만 의존($X' = R_{rl} b_p + \rho_p t_{rl}$)하므로 `S`/`W` 변경 없이 점 스칼라 항 `V_p`(1×1)만 갱신.
+- **할 일:**
+  - [ ] Frontend: `has_stereo == 1`일 때 키프레임에서 우측 이미지에 좌→우 매칭(epipolar 탐색 또는 KLT)으로 즉시 metric `inv_depth` 초기화
+  - [ ] Backend: `BaProblem.obs_cam` + `(R_rl, t_rl)` 지원 추가(동일 KF 좌–우 관측 우선, 타 KF 우측 관측은 옵션 비교)
+  - [ ] 초기화 분기: `has_stereo == 1`일 때 첫 키프레임부터 즉시 스케일 확정(단안 SfM 초기화 대기 생략)
+  - [ ] EuRoC · UZH-FPV · OpenLORIS에서 단안+IMU 대비 Sparse Stereo+IMU의 ATE, 초기화 실패율, 스케일 표류, 추가 연산량 비교
+
 ## 장기 (타겟 센서 확정 후)
 
 - [ ] rolling shutter 1차 보정(행 좌표 비례 포즈 보간, 7.3), 노출 시간 메타데이터 보정(7.1)
