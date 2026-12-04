@@ -30,3 +30,5 @@ done
 mkdir -p build/scratch
 printf '%s' "$CMDS" > build/scratch/openloris_cmds.txt
 docker/ros2/run.sh "xargs -P ${JOBS:-2} -d '\n' -I{} sh -c '{}' < /vio_test/build/scratch/openloris_cmds.txt"
+# IMU-frame GT (gt_imu.csv) and base_link GT (gt_base.txt) for every converted sequence
+docker/ros2/run.sh "python3 /vio_test/tools/openloris_gt.py \$(ls -d /data/openloris/$SENSOR/*/)"
