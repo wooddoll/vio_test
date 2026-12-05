@@ -1695,9 +1695,40 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
             }
 }
 
+namespace {
+// inline Hamming distance of 256-bit descriptors for the pose-free search (popcnt instruction where available;
+// the core vio_hamming256 is an out-of-line call and, without -mpopcnt, a library popcount)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("popcnt")))
+#endif
+inline int ham256(const uint8_t *a, const uint8_t *b)
+{
+    uint64_t x[4], y[4];
+    std::memcpy(x, a, 32);
+    std::memcpy(y, b, 32);
+    return __builtin_popcountll(x[0] ^ y[0]) + __builtin_popcountll(x[1] ^ y[1]) + __builtin_popcountll(x[2] ^ y[2]) + __builtin_popcountll(x[3] ^ y[3]);
+}
+}  // namespace
+
+void Map::mih_update(int last_old)
+{
+    for (; mih_seen_ < pt_.size(); mih_seen_++) mih_pending_.push_back((int)mih_seen_);
+    size_t w = 0;
+    for (size_t r = 0; r < mih_pending_.size(); r++) {
+        const int i = mih_pending_[r];
+        const MapPoint &p = pt_[i];
+        if (!p.has_desc || p.host > last_old) {  // later (a track gets its descriptor and host when it is first described)
+            mih_pending_[w++] = i;
+            continue;
+        }
+        for (uint32_t c = 0; c < 16; c++) mih_[c << 16 | (uint32_t)p.desc[2 * c] << 8 | p.desc[2 * c + 1]].push_back(i);
+    }
+    mih_pending_.resize(w);
+}
+
 void Map::associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
                          const std::unordered_map<int, Landmark> &L, std::vector<unsigned char> &mem,
-                         std::vector<std::pair<int, int>> *out, AssocStats *st) const
+                         std::vector<std::pair<int, int>> *out, AssocStats *st)
 {
     const auto tic = std::chrono::steady_clock::now();
     *st = AssocStats();
@@ -1705,24 +1736,51 @@ void Map::associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, c
     if (last_old < 0 || feat.empty()) return;
     std::unordered_map<int, char> cur_ids;
     for (const auto &f : feat) cur_ids[f.id] = 1;
-    std::vector<int> cand;  // old map points with a descriptor
-    for (size_t i = 0; i < pt_.size(); i++) {
+    auto usable = [&](int i) {
         const MapPoint &p = pt_[i];
-        if (p.has_desc && p.host <= last_old && !L.count(p.track) && !cur_ids.count(p.track)) cand.push_back((int)i);
-    }
-    st->candidates = (int)cand.size();
-    if (cand.empty()) return;
-    // 1. votes: nearest old map point of every descriptor
+        return p.has_desc && p.host <= last_old && !L.count(p.track) && !cur_ids.count(p.track);
+    };
+    std::vector<int> cand;  // old map points with a descriptor (brute force, and the neighbourhood matching below)
     std::vector<int> votes(K, 0);
-    for (const auto &f : feat) {
-        if (!f.has_desc) continue;
-        int b1 = 1 << 20, bp = -1;
-        for (int i : cand) {
-            const int d = vio_hamming256(pt_[i].desc.data(), f.desc.data());
-            if (d < b1) b1 = d, bp = i;
+    if (o.lf_mih) {
+        mih_update(last_old);
+        st->candidates = (int)mih_.size();
+        // 1. votes: nearest old map point among those sharing a 16-bit chunk with the descriptor
+        std::vector<int> seen_stamp(pt_.size(), -1);
+        for (size_t j = 0; j < feat.size(); j++) {
+            const KfFeat &f = feat[j];
+            if (!f.has_desc) continue;
+            int b1 = 1 << 20, bp = -1;
+            for (uint32_t c = 0; c < 16; c++) {
+                const uint32_t key = c << 16 | (uint32_t)f.desc[2 * c] << 8 | f.desc[2 * c + 1];
+                auto it = mih_.find(key);
+                if (it == mih_.end()) continue;
+                for (int i : it->second) {
+                    if (seen_stamp[i] == (int)j) continue;
+                    seen_stamp[i] = (int)j;
+                    const int d = ham256(pt_[i].desc.data(), f.desc.data());
+                    if (d < b1 && usable(i)) b1 = d, bp = i;
+                }
+            }
+            if (bp >= 0 && b1 <= o.lf_vote_ham) votes[pt_[bp].host]++;
         }
-        if (bp >= 0 && b1 <= o.lf_vote_ham) votes[pt_[bp].host]++;
+    } else {
+        for (size_t i = 0; i < pt_.size(); i++)
+            if (usable((int)i)) cand.push_back((int)i);
+        st->candidates = (int)cand.size();
+        if (cand.empty()) return;
+        // 1. votes: nearest old map point of every descriptor
+        for (const auto &f : feat) {
+            if (!f.has_desc) continue;
+            int b1 = 1 << 20, bp = -1;
+            for (int i : cand) {
+                const int d = ham256(pt_[i].desc.data(), f.desc.data());
+                if (d < b1) b1 = d, bp = i;
+            }
+            if (bp >= 0 && b1 <= o.lf_vote_ham) votes[pt_[bp].host]++;
+        }
     }
+    st->ms_vote = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
     int kb = -1, vb = 0;  // best keyframe by votes summed over its neighbourhood
     for (int k = 0; k <= last_old; k++) {
         int v = 0;
@@ -1740,13 +1798,21 @@ void Map::associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, c
         int p, f, d;
     };
     std::vector<M> best_of_feat(feat.size(), M{-1, -1, 1 << 20});
-    for (int i : cand) {
+    std::vector<int> nb;  // usable points hosted in the neighbourhood (from the keyframe observations)
+    {
+        std::unordered_map<int, char> got;
+        for (int k = std::max(0, kb - o.lf_nbr); k <= std::min(last_old, kb + o.lf_nbr); k++)
+            for (const auto &ob : kf_[k].obs) {
+                const MapPoint &p = pt_[ob.pt];
+                if (p.host >= kb - o.lf_nbr && p.host <= kb + o.lf_nbr && usable(ob.pt) && !got[ob.pt]) got[ob.pt] = 1, nb.push_back(ob.pt);
+            }
+    }
+    for (int i : nb) {
         const MapPoint &p = pt_[i];
-        if (p.host < kb - o.lf_nbr || p.host > kb + o.lf_nbr) continue;
         int b1 = 1 << 20, b2 = 1 << 20, bf = -1;
         for (size_t j = 0; j < feat.size(); j++) {
             if (!feat[j].has_desc) continue;
-            const int d = vio_hamming256(p.desc.data(), feat[j].desc.data());
+            const int d = ham256(p.desc.data(), feat[j].desc.data());
             if (d < b1) b2 = b1, b1 = d, bf = (int)j;
             else if (d < b2) b2 = d;
         }
@@ -1756,6 +1822,7 @@ void Map::associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, c
     std::vector<M> m;
     for (const auto &b : best_of_feat)
         if (b.p >= 0) m.push_back(b);
+    st->ms_match = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count() - st->ms_vote;
     st->matches = (int)m.size();
     auto done = [&]() { st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count(); };
     if ((int)m.size() < std::max(o.min_matches, o.lf_min_inl)) {

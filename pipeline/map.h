@@ -97,6 +97,7 @@ struct MapOptions {
     int lf = 0, lf_every = 1, lf_vote_ham = 40, lf_min_votes = 8, lf_nbr = 5, lf_gap = 30, lf_min_inl = 20;
     double lf_max_dp = 3.0, lf_max_drot_deg = 20.0;
     float lf_thr_px = 2.0f;  // PnP inlier threshold of the pose-free search
+    int lf_mih = 1;          // votes through the multi-index hash (0: brute force over all old points)
     // mode 0: verified matches enter the window BA (v1/v2, not adopted). mode 1 (user decision
     // 2026-12-05, option b): the window never sees the map; a verified PnP pose only sets an
     // output correction (4-DoF world transform raw VIO -> map), applied rate-limited to the output
@@ -243,12 +244,12 @@ struct AssocStats {
     double dp = 0, drot_deg = 0;
     double R_wc[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, p_wc[3] = {0, 0, 0};  // accepted PnP camera pose (map world)
     int votes = 0, vote_kf = -1;  // pose-free search: best keyframe and its votes
-    double ms = 0;
+    double ms = 0, ms_vote = 0, ms_match = 0;
 };
 
 class Map {
 public:
-    void clear() { kf_.clear(), pt_.clear(), by_track_.clear(); }
+    void clear() { kf_.clear(), pt_.clear(), by_track_.clear(), mih_.clear(), mih_pending_.clear(), mih_seen_ = 0; }
     // A keyframe leaving the window: its landmarks (live landmark table) become map points.
     // C: map frame <- raw VIO frame for the pose and the new points (nullptr: identity).
     // Observations of tracks that already are map points, or are linked to one (assoc), are added to it.
@@ -273,7 +274,7 @@ public:
     // pose-free loop search (see MapOptions lf): same outputs as associate; st->votes / st->vote_kf added
     void associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
                         const std::unordered_map<int, Landmark> &L, std::vector<unsigned char> &mem,
-                        std::vector<std::pair<int, int>> *out, AssocStats *st) const;
+                        std::vector<std::pair<int, int>> *out, AssocStats *st);
     const std::vector<MapKf> &keyframes() const { return kf_; }
     // mode 3: local map tracking (see MapOptions); out: (detection index, map point)
     int track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det, const std::vector<char> &det_ok,
@@ -307,6 +308,11 @@ private:
     std::vector<MapPoint> pt_;
     std::vector<std::vector<std::pair<int, int>>> pidx_;  // point -> (map keyframe, index in its obs), incremental
     std::vector<size_t> pidx_done_;
+    // pose-free search: multi-index hashing of old map point descriptors (16 chunks of 16 bits; key chunk << 16 | value)
+    std::unordered_map<uint32_t, std::vector<int>> mih_;
+    std::vector<int> mih_pending_;  // points not indexed yet (too young or no descriptor yet)
+    size_t mih_seen_ = 0;           // points looked at so far
+    void mih_update(int last_old);
     void update_index();  // per map keyframe: observations already indexed
     std::unordered_map<int, int> by_track_;
 };

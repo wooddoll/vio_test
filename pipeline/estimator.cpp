@@ -68,8 +68,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         std::sscanf(e, "%d,%lf,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber,
                     &o_.map.pg_sth_per_m_deg);
     if (const char *e = std::getenv("E8_LF"))  // pose-free loop search: on, every, vote hamming, min votes, min inliers, max dp, max drot
-        std::sscanf(e, "%d,%d,%d,%d,%d,%lf,%lf,%f", &o_.map.lf, &o_.map.lf_every, &o_.map.lf_vote_ham, &o_.map.lf_min_votes, &o_.map.lf_min_inl,
-                    &o_.map.lf_max_dp, &o_.map.lf_max_drot_deg, &o_.map.lf_thr_px);
+        std::sscanf(e, "%d,%d,%d,%d,%d,%lf,%lf,%f,%d", &o_.map.lf, &o_.map.lf_every, &o_.map.lf_vote_ham, &o_.map.lf_min_votes, &o_.map.lf_min_inl,
+                    &o_.map.lf_max_dp, &o_.map.lf_max_drot_deg, &o_.map.lf_thr_px, &o_.map.lf_mih);
     if (const char *e = std::getenv("E8_MAP_MINAGE")) o_.map.min_age_s = std::atof(e);
     if (const char *e = std::getenv("E8_PROX"))  // experiments: radius px, separation px, max Hamming
         o_.map.prox = std::sscanf(e, "%f,%f,%d,%lf", &o_.map.prox_px, &o_.map.prox_sep_px, &o_.map.prox_max_hamming, &o_.map.prox_follow_s) >= 1;
@@ -750,8 +750,8 @@ void Estimator::map_step(EstFrameOut *out)
         lf_rej_[std::min(3, std::max(0, s2.reject))]++;
         static const bool lfdbg = std::getenv("E8_LF_DBG") != nullptr;
         if (lfdbg)
-            std::fprintf(stderr, "lfdbg %.3f cand %d votes %d kf %d kft %.3f matches %d inl %d rej %d\n", W.back().t, s2.candidates, s2.votes, s2.vote_kf,
-                         s2.vote_kf >= 0 ? map_.keyframes()[s2.vote_kf].t : 0.0, s2.matches, s2.inliers, s2.reject);
+            std::fprintf(stderr, "lfdbg %.3f cand %d votes %d kf %d kft %.3f matches %d inl %d rej %d ms %.2f vote %.2f match %.2f\n", W.back().t, s2.candidates, s2.votes,
+                         s2.vote_kf, s2.vote_kf >= 0 ? map_.keyframes()[s2.vote_kf].t : 0.0, s2.matches, s2.inliers, s2.reject, s2.ms, s2.ms_vote, s2.ms_match);
         if (s2.reject >= 2 || !l2.empty()) {
             char b[240];
             std::snprintf(b, sizeof b, "estimator: map free at %.6f: votes %d kf %d (t %.6f) matches %d inliers %d dp %.3f drot %.2f reject %d (%.2f ms)\n", W.back().t,
