@@ -17,7 +17,7 @@ namespace vio {
 namespace pipe {
 
 void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, const std::unordered_map<int, Landmark> &L,
-                       const std::unordered_map<int, int> &assoc, const Pose *C)
+                       const std::unordered_map<int, int> &assoc, const Pose *C, bool refresh, long fresh_kf)
 {
     std::unordered_map<int, const KfFeat *> fid;
     for (const auto &f : feat)
@@ -26,7 +26,17 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
     MapKf mk;
     mk.t = kf.t;
     mk.T_raw = kf.T_wc;
-    mk.T_wc = C ? compose(*C, kf.T_wc) : kf.T_wc;
+    {  // the window rotation drifts off orthonormal (~1e-5); chaining through inverse(T_raw) would accumulate it
+        double *R = mk.T_raw.R, *r0 = R, *r1 = R + 3, *r2 = R + 6;
+        double n0 = std::sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+        for (int a = 0; a < 3; a++) r0[a] /= n0;
+        const double d = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+        for (int a = 0; a < 3; a++) r1[a] -= d * r0[a];
+        double n1 = std::sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+        for (int a = 0; a < 3; a++) r1[a] /= n1;
+        r2[0] = r0[1] * r1[2] - r0[2] * r1[1], r2[1] = r0[2] * r1[0] - r0[0] * r1[2], r2[2] = r0[0] * r1[1] - r0[1] * r1[0];
+    }
+    mk.T_wc = C ? compose(*C, mk.T_raw) : mk.T_raw;
     for (const auto &o : kf.obs) {
         int ip = -1;
         auto at = assoc.find(o.id);
@@ -46,7 +56,7 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
             }
         } else {
             auto it = L.find(o.id);
-            if (it == L.end() || it->second.n_kf < 2) continue;
+            if (it == L.end() || it->second.n_kf < 2 || it->second.last_kf < fresh_kf) continue;  // stale estimates stay out
             auto jt = fid.find(o.id);
             MapPoint p;
             p.track = o.id;
@@ -72,6 +82,20 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
         pt_[ip].n_obs++;
     }
     kf_.push_back(mk);  // one map keyframe per window keyframe (indices stay simple)
+    if (refresh) {  // tracks still in the window: the window estimate (with the IMU) replaces the map snapshot
+        for (const auto &e : L) {
+            auto bt = by_track_.find(e.first);
+            if (bt == by_track_.end() || e.second.n_kf < 2 || e.second.last_kf < fresh_kf || pt_[bt->second].relinked) continue;
+            double Xr[3] = {e.second.X[0], e.second.X[1], e.second.X[2]}, Xm[3];
+            if (C) {
+                g3::mv(C->R, Xr, Xm);
+                for (int a = 0; a < 3; a++) Xm[a] += C->p[a];
+            } else {
+                for (int a = 0; a < 3; a++) Xm[a] = Xr[a];
+            }
+            for (int a = 0; a < 3; a++) pt_[bt->second].X[a] = (float)Xm[a];
+        }
+    }
 }
 
 namespace {
@@ -87,6 +111,16 @@ void retract(Pose *T, const double *d)
 }
 
 // relative pose prior residual (6): log(Rm^T Ri^T Rj), Ri^T (pj - pi) - pm
+// Ti^-1 Tj
+Pose rel_raw(const Pose &Ti, const Pose &Tj)
+{
+    Pose M;
+    double d[3] = {Tj.p[0] - Ti.p[0], Tj.p[1] - Ti.p[1], Tj.p[2] - Ti.p[2]};
+    g3::mtm(Ti.R, Tj.R, M.R);
+    g3::mtv(Ti.R, d, M.p);
+    return M;
+}
+
 void prior_res(const Pose &Ti, const Pose &Tj, const Pose &M, double *r)
 {
     double Rrel[9], E[9], d[3], prel[3];
@@ -449,9 +483,8 @@ int Map::track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det
     return (int)out->size();
 }
 
-void Map::retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_mature)
+void Map::update_index()
 {
-    if (kf_.empty()) return;
     // index new observations (keyframes may get observations after they were added: extra points with older keyframes)
     if (pidx_.size() < pt_.size()) pidx_.resize(pt_.size());
     pidx_done_.resize(kf_.size(), 0);
@@ -461,6 +494,363 @@ void Map::retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_m
             if (pt >= (int)pidx_.size()) pidx_.resize(pt + 1);
             pidx_[pt].push_back({(int)k, (int)pidx_done_[k]});
         }
+}
+
+namespace {
+void so3_exp(const double *w, double *R)
+{
+    const double th = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    const double K[9] = {0, -w[2], w[1], w[2], 0, -w[0], -w[1], w[0], 0};
+    double K2[9];
+    g3::mm(K, K, K2);
+    const double a = th < 1e-8 ? 1.0 : std::sin(th) / th, b = th < 1e-8 ? 0.5 : (1 - std::cos(th)) / (th * th);
+    for (int i = 0; i < 9; i++) R[i] = (i % 4 == 0 ? 1.0 : 0.0) + a * K[i] + b * K2[i];
+}
+}  // namespace
+
+bool Map::local_ba(const MapOptions &o, float focal, LbaStats *st)
+{
+    const auto tic = std::chrono::steady_clock::now();
+    *st = LbaStats();
+    if (kf_.size() < 3) return false;
+    update_index();
+    const int kn = (int)kf_.size() - 1;
+    // covisibility of the newest keyframe
+    std::unordered_map<int, int> shared;
+    for (const auto &ob : kf_[kn].obs) {
+        if (ob.bad || ob.pt >= (int)pidx_.size()) continue;
+        for (const auto &e : pidx_[ob.pt])
+            if (e.first != kn && !kf_[e.first].obs[e.second].bad) shared[e.first]++;
+    }
+    if (std::getenv("E8_LBA_DBG")) {
+        int n2 = 0, nklt = 0;
+        for (const auto &ob : kf_[kn].obs) n2 += pidx_[ob.pt].size() >= 2, nklt += ob.prior;
+        int best = 0;
+        for (const auto &c : shared) best = std::max(best, c.second);
+        std::fprintf(stderr, "lbacov kf %d obs %zu (klt %d) pts>=2 %d covis kfs %zu best shared %d\n", kn, kf_[kn].obs.size(), nklt, n2, shared.size(), best);
+        // initial reprojection error of the newest keyframe, split by point age (keyframes since the first observation)
+        std::vector<double> ea[3];
+        for (const auto &ob : kf_[kn].obs) {
+            const MapPoint &P = pt_[ob.pt];
+            const Pose &T = kf_[kn].T_wc;
+            double e[3] = {P.X[0] - T.p[0], P.X[1] - T.p[1], P.X[2] - T.p[2]}, Xc[3];
+            g3::mtv(T.R, e, Xc);
+            if (Xc[2] < 0.05) continue;
+            int first = kn;
+            for (const auto &q : pidx_[ob.pt]) first = std::min(first, q.first);
+            const int age = kn - first, b = age == 0 ? 0 : (age <= 3 ? 1 : 2);
+            ea[b].push_back(focal * std::hypot(Xc[0] / Xc[2] - ob.x, Xc[1] / Xc[2] - ob.y));
+        }
+        std::fprintf(stderr, "lbares kf %d", kn);
+        for (int b = 0; b < 3; b++) {
+            auto &v = ea[b];
+            std::sort(v.begin(), v.end());
+            std::fprintf(stderr, " | age%s n %zu p50 %.2f p90 %.2f", b == 0 ? "0" : (b == 1 ? "1-3" : "4+"), v.size(), v.empty() ? 0.0 : v[v.size() / 2],
+                         v.empty() ? 0.0 : v[v.size() * 9 / 10]);
+        }
+        std::fprintf(stderr, "\n");
+        if (std::getenv("E8_LBA_NOOPT")) return false;
+    }
+    std::vector<std::pair<int, int>> cv(shared.begin(), shared.end());
+    std::sort(cv.begin(), cv.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first > b.first; });
+    std::vector<int> local = {kn};
+    for (const auto &c : cv)
+        if ((int)local.size() < o.lba_n_local && c.second >= o.lba_min_shared) local.push_back(c.first);
+    std::unordered_map<int, int> slot;  // map keyframe -> 0..: local first, then fixed
+    for (size_t i = 0; i < local.size(); i++) slot[local[i]] = (int)i;
+    // local points: seen by a local keyframe in >= 2 keyframes
+    std::vector<int> pts;
+    {
+        std::unordered_map<int, char> seen;
+        for (int k : local)
+            for (const auto &ob : kf_[k].obs)
+                if (!ob.bad && !seen[ob.pt]) {
+                    seen[ob.pt] = 1;
+                    int n = 0;
+                    for (const auto &e : pidx_[ob.pt]) n += !kf_[e.first].obs[e.second].bad;
+                    if (n >= 2) pts.push_back(ob.pt);
+                }
+    }
+    // fixed: other keyframes seeing local points, the most shared first
+    std::unordered_map<int, int> fcount;
+    for (int p : pts)
+        for (const auto &e : pidx_[p])
+            if (!slot.count(e.first) && !kf_[e.first].obs[e.second].bad) fcount[e.first]++;
+    std::vector<std::pair<int, int>> fc(fcount.begin(), fcount.end());
+    std::sort(fc.begin(), fc.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first > b.first; });
+    const int nl = (int)local.size();
+    for (const auto &f : fc) {
+        if ((int)slot.size() - nl >= o.lba_n_fixed) break;
+        slot[f.first] = (int)slot.size();
+    }
+    const int nf = (int)slot.size() - nl;
+    if (nf < 1) return false;  // the gauge (and the scale) come from fixed keyframes
+    std::vector<int> kfs(slot.size());
+    for (const auto &e : slot) kfs[e.second] = e.first;
+    // observations per point (slots in the problem)
+    struct Ob {
+        int s;      // slot
+        int kf, oi; // map keyframe, index in its obs
+        double x, y;
+        bool out;
+    };
+    std::vector<std::vector<Ob>> po(pts.size());
+    std::vector<std::array<double, 3>> X(pts.size());
+    for (size_t i = 0; i < pts.size(); i++) {
+        for (const auto &e : pidx_[pts[i]]) {
+            auto it = slot.find(e.first);
+            const auto &ob = kf_[e.first].obs[e.second];
+            if (it == slot.end() || ob.bad) continue;
+            po[i].push_back({it->second, e.first, e.second, ob.x, ob.y, false});
+        }
+        for (int a = 0; a < 3; a++) X[i][a] = pt_[pts[i]].X[a];
+    }
+    std::vector<Pose> T(kfs.size());
+    for (size_t k = 0; k < kfs.size(); k++) T[k] = kf_[kfs[k]].T_wc;
+    // VIO relative-motion priors between consecutive map keyframes in the problem (one of them local)
+    struct Edge {
+        int si, sj;
+        Pose M;
+    };
+    std::vector<Edge> edges;
+    if (o.lba_rel_t > 0)
+        for (size_t k = 0; k < kfs.size(); k++) {
+            const int i = kfs[k];
+            auto jt = slot.find(i + 1);
+            if (jt == slot.end() || ((int)k >= nl && jt->second >= nl)) continue;
+            const MapKf &A = kf_[i];
+            edges.push_back({(int)k, jt->second, A.has_rel ? A.rel : rel_raw(A.T_raw, kf_[i + 1].T_raw)});
+        }
+    const double wt = o.lba_rel_t > 0 ? 1.0 / (o.lba_rel_t * o.lba_rel_t * focal * focal) : 0.0;
+    const double wr = o.lba_rel_r > 0 ? 1.0 / std::pow(o.lba_rel_r * M_PI / 180.0 * focal, 2) : 0.0;
+    auto eres = [&](const std::vector<Pose> &Tq, const Edge &E, double *r) {
+        prior_res(Tq[E.si], Tq[E.sj], E.M, r);
+        for (int a = 0; a < 3; a++) r[a] *= std::sqrt(wr), r[3 + a] *= std::sqrt(wt);
+    };
+    auto perturb = [&](const Pose &P, int a, double eps) {
+        Pose Q = P;
+        if (a < 3) {
+            double w[3] = {0, 0, 0}, dR[9];
+            w[a] = eps;
+            so3_exp(w, dR);
+            g3::mm(P.R, dR, Q.R);
+        } else {
+            Q.p[a - 3] += eps;
+        }
+        return Q;
+    };
+    st->local = nl, st->fixed = nf, st->points = (int)pts.size();
+    for (const auto &v : po) st->obs += (int)v.size();
+    const double hd = o.lba_huber_px / focal;
+    // residual and Jacobians of one observation; false when behind the camera
+    auto lin = [&](const Pose &P, const double *Xw, const Ob &b, double *r, double *Jx, double *Jt) {
+        const double e[3] = {Xw[0] - P.p[0], Xw[1] - P.p[1], Xw[2] - P.p[2]};
+        double Xc[3];
+        g3::mtv(P.R, e, Xc);
+        if (Xc[2] < 0.05) return false;
+        const double iz = 1.0 / Xc[2];
+        r[0] = Xc[0] * iz - b.x, r[1] = Xc[1] * iz - b.y;
+        const double Jp[6] = {iz, 0, -Xc[0] * iz * iz, 0, iz, -Xc[1] * iz * iz};
+        // d Xc / d X = R^T; d Xc / d dtheta = [Xc]x; d Xc / d dp = -R^T
+        for (int a = 0; a < 2; a++) {
+            for (int j = 0; j < 3; j++) {
+                double v = 0;
+                for (int c = 0; c < 3; c++) v += Jp[3 * a + c] * P.R[j * 3 + c];  // (R^T)[c][j] = R[j][c]
+                Jx[3 * a + j] = v;
+                Jt[6 * a + 3 + j] = -v;
+            }
+            const double S[9] = {0, -Xc[2], Xc[1], Xc[2], 0, -Xc[0], -Xc[1], Xc[0], 0};
+            for (int j = 0; j < 3; j++) Jt[6 * a + j] = Jp[3 * a] * S[j] + Jp[3 * a + 1] * S[3 + j] + Jp[3 * a + 2] * S[6 + j];
+        }
+        return true;
+    };
+    auto cost = [&](const std::vector<Pose> &Tq, const std::vector<std::array<double, 3>> &Xq) {
+        double c = 0;
+        for (size_t i = 0; i < po.size(); i++)
+            for (const auto &b : po[i]) {
+                if (b.out) continue;
+                double r[2], Jx[6], Jt[12];
+                if (!lin(Tq[b.s], Xq[i].data(), b, r, Jx, Jt)) {
+                    c += hd * hd * 100;
+                    continue;
+                }
+                const double n = std::hypot(r[0], r[1]);
+                c += n <= hd ? n * n : 2 * hd * n - hd * hd;
+            }
+        for (const auto &E : edges) {
+            double r[6];
+            eres(Tq, E, r);
+            for (int a = 0; a < 6; a++) c += r[a] * r[a];
+        }
+        return c;
+    };
+    const int nv = 6 * nl;
+    double mu = 1e-4;
+    auto round = [&](int iters) {
+        double c0 = cost(T, X);
+        for (int it = 0; it < iters; it++) {
+            std::vector<double> S(nv * nv, 0.0), g(nv, 0.0);
+            std::vector<std::array<double, 9>> Hpi(pts.size());
+            std::vector<std::array<double, 3>> gp(pts.size());
+            std::vector<std::vector<std::array<double, 18>>> Wb(pts.size());  // Hcp blocks (6x3) per observation
+            for (size_t i = 0; i < pts.size(); i++) {
+                double Hp[9] = {0}, gq[3] = {0};
+                Wb[i].assign(po[i].size(), {});
+                for (size_t m = 0; m < po[i].size(); m++) {
+                    const Ob &b = po[i][m];
+                    std::fill(Wb[i][m].begin(), Wb[i][m].end(), 0.0);
+                    if (b.out) continue;
+                    double r[2], Jx[6], Jt[12];
+                    if (!lin(T[b.s], X[i].data(), b, r, Jx, Jt)) continue;
+                    const double n = std::hypot(r[0], r[1]), w = n <= hd ? 1.0 : hd / n;
+                    for (int a = 0; a < 3; a++) {
+                        for (int c = 0; c < 3; c++) Hp[3 * a + c] += w * (Jx[a] * Jx[c] + Jx[3 + a] * Jx[3 + c]);
+                        gq[a] += w * (Jx[a] * r[0] + Jx[3 + a] * r[1]);
+                    }
+                    if (b.s >= nl) continue;
+                    const int o6 = 6 * b.s;
+                    for (int a = 0; a < 6; a++) {
+                        for (int c = 0; c < 6; c++) S[(o6 + a) * nv + o6 + c] += w * (Jt[a] * Jt[c] + Jt[6 + a] * Jt[6 + c]);
+                        g[o6 + a] += w * (Jt[a] * r[0] + Jt[6 + a] * r[1]);
+                        for (int c = 0; c < 3; c++) Wb[i][m][3 * a + c] = w * (Jt[a] * Jx[c] + Jt[6 + a] * Jx[3 + c]);
+                    }
+                }
+                for (int a = 0; a < 3; a++) Hp[4 * a] *= 1.0 + mu, Hp[4 * a] += 1e-9;
+                double Hi[9];
+                if (!g3::inv3(Hp, Hi)) std::fill(Hi, Hi + 9, 0.0);
+                std::copy(Hi, Hi + 9, Hpi[i].begin());
+                std::copy(gq, gq + 3, gp[i].begin());
+                // S -= W Hpi W^T, g -= W Hpi gp
+                for (size_t m = 0; m < po[i].size(); m++) {
+                    if (po[i][m].out || po[i][m].s >= nl) continue;
+                    const int om = 6 * po[i][m].s;
+                    double WH[18];  // W_m Hpi (6x3)
+                    for (int a = 0; a < 6; a++)
+                        for (int c = 0; c < 3; c++) WH[3 * a + c] = Wb[i][m][3 * a] * Hi[c] + Wb[i][m][3 * a + 1] * Hi[3 + c] + Wb[i][m][3 * a + 2] * Hi[6 + c];
+                    for (int a = 0; a < 6; a++) g[om + a] -= WH[3 * a] * gq[0] + WH[3 * a + 1] * gq[1] + WH[3 * a + 2] * gq[2];
+                    for (size_t n2 = 0; n2 < po[i].size(); n2++) {
+                        if (po[i][n2].out || po[i][n2].s >= nl) continue;
+                        const int on = 6 * po[i][n2].s;
+                        for (int a = 0; a < 6; a++)
+                            for (int c = 0; c < 6; c++)
+                                S[(om + a) * nv + on + c] -= WH[3 * a] * Wb[i][n2][3 * c] + WH[3 * a + 1] * Wb[i][n2][3 * c + 1] + WH[3 * a + 2] * Wb[i][n2][3 * c + 2];
+                    }
+                }
+            }
+            for (const auto &E : edges) {  // numeric Jacobians (6x6 per side), consistent with the update below
+                double r0[6], J[2][36];
+                eres(T, E, r0);
+                const int sl[2] = {E.si, E.sj};
+                for (int q = 0; q < 2; q++) {
+                    if (sl[q] >= nl) continue;
+                    std::vector<Pose> Tp = T;
+                    for (int a = 0; a < 6; a++) {
+                        Tp[sl[q]] = perturb(T[sl[q]], a, 1e-6);
+                        double r1[6];
+                        eres(Tp, E, r1);
+                        for (int b = 0; b < 6; b++) J[q][6 * b + a] = (r1[b] - r0[b]) / 1e-6;
+                    }
+                    Tp[sl[q]] = T[sl[q]];
+                }
+                for (int q = 0; q < 2; q++) {
+                    if (sl[q] >= nl) continue;
+                    const int oq = 6 * sl[q];
+                    for (int a = 0; a < 6; a++) {
+                        double ga = 0;
+                        for (int b = 0; b < 6; b++) ga += J[q][6 * b + a] * r0[b];
+                        g[oq + a] += ga;
+                    }
+                    for (int q2 = 0; q2 < 2; q2++) {
+                        if (sl[q2] >= nl) continue;
+                        const int o2 = 6 * sl[q2];
+                        for (int a = 0; a < 6; a++)
+                            for (int c = 0; c < 6; c++) {
+                                double h = 0;
+                                for (int b = 0; b < 6; b++) h += J[q][6 * b + a] * J[q2][6 * b + c];
+                                S[(oq + a) * nv + o2 + c] += h;
+                            }
+                    }
+                }
+            }
+            for (int a = 0; a < nv; a++) S[a * nv + a] *= 1.0 + mu, S[a * nv + a] += 1e-9;
+            std::vector<double> dx = g;
+            if (!chol_solve(S, dx, nv)) {
+                mu *= 10;
+                continue;
+            }
+            // candidate update (minus: dx solves H dx = g)
+            std::vector<Pose> T2 = T;
+            for (int k = 0; k < nl; k++) {
+                const double w[3] = {-dx[6 * k], -dx[6 * k + 1], -dx[6 * k + 2]};
+                double dR[9], R[9];
+                so3_exp(w, dR);
+                g3::mm(T[k].R, dR, R);
+                std::memcpy(T2[k].R, R, sizeof R);
+                for (int a = 0; a < 3; a++) T2[k].p[a] = T[k].p[a] - dx[6 * k + 3 + a];
+            }
+            std::vector<std::array<double, 3>> X2 = X;
+            for (size_t i = 0; i < pts.size(); i++) {
+                double rhs[3] = {gp[i][0], gp[i][1], gp[i][2]};
+                for (size_t m = 0; m < po[i].size(); m++) {
+                    if (po[i][m].out || po[i][m].s >= nl) continue;
+                    const double *d = &dx[6 * po[i][m].s];
+                    for (int c = 0; c < 3; c++)
+                        for (int a = 0; a < 6; a++) rhs[c] -= Wb[i][m][3 * a + c] * d[a];
+                }
+                for (int a = 0; a < 3; a++) X2[i][a] = X[i][a] - (Hpi[i][3 * a] * rhs[0] + Hpi[i][3 * a + 1] * rhs[1] + Hpi[i][3 * a + 2] * rhs[2]);
+            }
+            const double c1 = cost(T2, X2);
+            st->iters++;
+            if (c1 < c0) {
+                T.swap(T2), X.swap(X2);
+                const bool conv = c0 - c1 < 1e-6 * c0;
+                c0 = c1, mu = std::max(1e-7, mu * 0.3);
+                if (conv) break;
+            } else {
+                mu *= 10;
+            }
+        }
+        return c0;
+    };
+    st->cost0 = cost(T, X);
+    round(std::max(1, o.lba_iters / 2));
+    // drop outliers, solve again
+    const double oth = o.lba_out_px / focal;
+    for (size_t i = 0; i < po.size(); i++)
+        for (auto &b : po[i]) {
+            double r[2], Jx[6], Jt[12];
+            if (!lin(T[b.s], X[i].data(), b, r, Jx, Jt) || std::hypot(r[0], r[1]) > oth) b.out = true, st->dropped++;
+        }
+    st->cost1 = round(o.lba_iters);
+    if (std::getenv("E8_LBA_DBG")) {
+        double mdp = 0;
+        for (int k = 0; k < nl; k++) {
+            const double d[3] = {T[k].p[0] - kf_[kfs[k]].T_wc.p[0], T[k].p[1] - kf_[kfs[k]].T_wc.p[1], T[k].p[2] - kf_[kfs[k]].T_wc.p[2]};
+            mdp = std::max(mdp, g3::norm(d));
+        }
+        std::fprintf(stderr, "lba t %.3f local %d fixed %d pts %d obs %d drop %d iters %d cost %.4g -> %.4g (%.4g) max dp %.4f\n", kf_[kn].t, nl, nf,
+                     (int)pts.size(), st->obs, st->dropped, st->iters, st->cost0 * focal * focal, st->cost1 * focal * focal, cost(T, X) * focal * focal, mdp);
+    }
+    // write back: local poses, points (with >= 2 inlier observations), outlier observations marked
+    for (int k = 0; k < nl; k++) kf_[kfs[k]].T_wc = T[k];
+    for (size_t i = 0; i < pts.size(); i++) {
+        int n = 0;
+        for (const auto &b : po[i]) {
+            if (b.out) kf_[b.kf].obs[b.oi].bad = true;
+            else n++;
+        }
+        if (n >= 2)
+            for (int a = 0; a < 3; a++) pt_[pts[i]].X[a] = (float)X[i][a];
+    }
+    st->ok = true;
+    st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
+    return true;
+}
+
+void Map::retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_mature)
+{
+    if (kf_.empty()) return;
+    update_index();
     const MapKf &N = kf_.back();
     const double thr = o.rt_max_px / focal;
     for (const auto &ob0 : N.obs) {

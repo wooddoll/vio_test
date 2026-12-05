@@ -85,6 +85,14 @@ public:
 
 private:
     void triangulate(bool all);
+
+public:
+    // landmarks last solved or triangulated before window keyframe `before` (outside the BA point budget, or tracks
+    // that ended): triangulated again from the current window poses into *L (a copy of landmarks(); the window's own
+    // landmarks are not changed). Returns the number refreshed
+    int refresh_stale(long before, std::unordered_map<int, Landmark> *L) const;
+
+private:
     KfOptions opt_;
     std::deque<Keyframe> win_;
     std::unordered_map<int, Landmark> lm_;

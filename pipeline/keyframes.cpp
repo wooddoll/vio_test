@@ -130,6 +130,50 @@ void KeyframeManager::add_keyframe(long index, const FrameObs &fo, const Pose &T
     triangulate(retriangulate_all);
 }
 
+int KeyframeManager::refresh_stale(long before, std::unordered_map<int, Landmark> *Lo) const
+{
+    struct Views {
+        int n = 0;
+        int kf[VIO_TRI_MAX_VIEWS];
+        float f[VIO_TRI_MAX_VIEWS][3];
+    };
+    std::unordered_map<int, Views> tv;
+    for (const auto &e : lm_)
+        if (e.second.last_kf < before) tv[e.first];
+    if (tv.empty()) return 0;
+    for (int i = 0; i < (int)win_.size(); i++)
+        for (const auto &o : win_[i].obs) {
+            auto it = tv.find(o.id);
+            if (it == tv.end() || it->second.n >= VIO_TRI_MAX_VIEWS) continue;
+            Views &v = it->second;
+            const float nn = std::sqrt(o.x * o.x + o.y * o.y + 1.0f);
+            v.kf[v.n] = i;
+            v.f[v.n][0] = o.x / nn, v.f[v.n][1] = o.y / nn, v.f[v.n][2] = 1.0f / nn;
+            v.n++;
+        }
+    int n = 0;
+    for (auto &e : tv) {
+        Views &v = e.second;
+        if (v.n < 2) continue;
+        float R[VIO_TRI_MAX_VIEWS][9], p[VIO_TRI_MAX_VIEWS][3];
+        for (int j = 0; j < v.n; j++) {
+            const Pose &T = win_[v.kf[j]].T_wc;
+            for (int a = 0; a < 9; a++) R[j][a] = (float)T.R[a];
+            for (int a = 0; a < 3; a++) p[j][a] = (float)T.p[a];
+        }
+        float X[3];
+        TriReport rep;
+        const int st = vio_triangulate(v.n, R, p, v.f, 2, X, &rep);
+        const float rms_px = rep.rms_angle * opt_.focal;
+        if (st != 0 || rep.status != 0 || rep.parallax_deg < opt_.tri_min_parallax_deg || rms_px > opt_.tri_max_rms_px) continue;
+        Landmark &L = (*Lo)[e.first];
+        for (int a = 0; a < 3; a++) L.X[a] = X[a];
+        L.n_kf = v.n, L.rms_px = rms_px, L.last_kf = win_.back().index;
+        n++;
+    }
+    return n;
+}
+
 void KeyframeManager::triangulate(bool all)
 {
     // views of each track in the window

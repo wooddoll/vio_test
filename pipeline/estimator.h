@@ -137,7 +137,9 @@ private:
     void map_x(const float *X, double *Y) const;  // map point in the window frame
     bool have_md_ = false;                        // mode 3 alignment: window <- map, 4-DoF (yaw, t)
     double md_yaw_ = 0, md_t_[3] = {0, 0, 0};
-    long n_md_ = 0, n_rt_ = 0, n_rt_mat_ = 0;  // window keyframe k, or the map keyframe in slot k - N
+    long n_vio_marg_ = 0, n_lba_stale_ = 0;  // marginalizations in VIO state (lba_skip); stale landmarks refreshed
+    long n_md_ = 0, n_rt_ = 0, n_rt_mat_ = 0, n_lba_ = 0, sum_lba_drop_ = 0, sum_lba_loc_ = 0, sum_lba_fix_ = 0;
+    double sum_lba_ms_ = 0;  // window keyframe k, or the map keyframe in slot k - N
     std::vector<std::vector<std::pair<int, int>>> pt_kfs_;  // map point -> (map keyframe, index in its obs), built incrementally
     size_t pt_kfs_n_ = 0;
     long n_mv_pts_ = 0, n_mv_obs_ = 0;

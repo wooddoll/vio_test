@@ -39,6 +39,7 @@ struct MapKfObs {
     int pt;
     float x, y;          // normalized
     bool prior = false;  // a KLT observation that was in the window BA: its information left in the marginalization prior
+    bool bad = false;    // dropped as an outlier by the map local BA (keep last: positional initializers set prior)
 };
 
 struct MapKf {
@@ -176,6 +177,18 @@ struct MapOptions {
     int rt_min_obs = 0;
     double rt_min_par_deg = 3.0, rt_max_px = 2.0, rt_max_sig = 0.1;
     int tl_mature = 0;
+    // map-layer local BA (ORB-SLAM LocalBundleAdjustment form, vision only): the newest map keyframe and its
+    // covisible keyframes (>= lba_min_shared points, at most lba_n_local) free in 6-DoF, the other keyframes
+    // seeing their points fixed (at most lba_n_fixed), points free in XYZ, Huber at lba_huber_px, two rounds
+    // with the outliers above lba_out_px dropped in between. lba_n_local 0: off
+    int lba_n_local = 0, lba_min_shared = 15, lba_n_fixed = 20, lba_iters = 10;
+    // lba_refresh bit 1: map points of tracks still in the window take the window estimate (chained) whenever a keyframe
+    // is added; bit 2: the map takes only window landmarks solved or re-triangulated with the current window poses; lba_skip: window keyframes after VIO initialization that do not enter the map (estimate settling)
+    int lba_refresh = 0, lba_skip = 0;
+    // VIO relative motion between consecutive map keyframes as a prior in the local BA (stand-in for the IMU terms):
+    // sigma in metres and degrees, 0: off
+    double lba_rel_t = 0, lba_rel_r = 0;
+    double lba_huber_px = 2.45, lba_out_px = 2.45;
     int tl_align = 0;         // 1: map keyframes and points enter the BA moved by the 4-DoF map -> window transform of the last accepted gate         // 1: the window keeps its 4-DoF gauge with map keyframes (core map_gauge4)      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
@@ -223,7 +236,7 @@ public:
     // C: map frame <- raw VIO frame for the pose and the new points (nullptr: identity).
     // Observations of tracks that already are map points, or are linked to one (assoc), are added to it.
     void add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, const std::unordered_map<int, Landmark> &L,
-                      const std::unordered_map<int, int> &assoc, const Pose *C = nullptr);
+                      const std::unordered_map<int, int> &assoc, const Pose *C = nullptr, bool refresh = false, long fresh_kf = -1);
     // Mode 2 covis BA on the newest map keyframes (see MapOptions); writes back when st->ok.
     bool covis_ba(const MapOptions &o, float focal, CovisStats *st);
     // continuous mode, accepted links: move the map keyframes after k_link (the newest linked old keyframe)
@@ -252,6 +265,12 @@ public:
     // re-triangulate (linear midpoint + point-only Gauss-Newton, poses fixed) every point observed in the
     // newest map keyframe from all its map keyframe observations; updates X, n_good, par_deg, sigma, mature
     void retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_mature);
+    struct LbaStats {
+        int local = 0, fixed = 0, points = 0, obs = 0, dropped = 0, iters = 0;
+        double cost0 = 0, cost1 = 0, ms = 0;
+        bool ok = false;
+    };
+    bool local_ba(const MapOptions &o, float focal, LbaStats *st);
     void set_rel(const Pose &rel) { if (!kf_.empty()) kf_.back().rel = rel, kf_.back().has_rel = true; }
     // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
     // to out, skipping tracks in skip and map points already in out
@@ -266,7 +285,8 @@ private:
     std::vector<MapKf> kf_;
     std::vector<MapPoint> pt_;
     std::vector<std::vector<std::pair<int, int>>> pidx_;  // point -> (map keyframe, index in its obs), incremental
-    std::vector<size_t> pidx_done_;  // per map keyframe: observations already indexed
+    std::vector<size_t> pidx_done_;
+    void update_index();  // per map keyframe: observations already indexed
     std::unordered_map<int, int> by_track_;
 };
 

@@ -79,6 +79,10 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         std::sscanf(e, "%f,%f,%d,%d,%f,%d,%d", &o_.map.tl_px, &o_.map.tl_out_px, &o_.map.tl_min, &o_.map.tl_max_pts, &o_.map.tl_pnp_px,
                     &o_.map.tl_wb, &o_.map.tl_gate);
     if (o_.map.mode == 3) o_.map.max_map_points = o_.map.tl_max_pts;
+    if (const char *e = std::getenv("E8_LBA_REL")) std::sscanf(e, "%lf,%lf", &o_.map.lba_rel_t, &o_.map.lba_rel_r);
+    if (const char *e = std::getenv("E8_LBA"))  // map local BA: local keyframes, min shared points, fixed keyframes, iterations
+        std::sscanf(e, "%d,%d,%d,%d,%d,%d", &o_.map.lba_n_local, &o_.map.lba_min_shared, &o_.map.lba_n_fixed, &o_.map.lba_iters, &o_.map.lba_refresh,
+                    &o_.map.lba_skip);
     if (const char *e = std::getenv("E8_RT"))  // re-triangulation: min inlier views, min parallax deg, max px, max sigma m; tracking mature only
         std::sscanf(e, "%d,%lf,%lf,%lf,%d", &o_.map.rt_min_obs, &o_.map.rt_min_par_deg, &o_.map.rt_max_px, &o_.map.rt_max_sig, &o_.map.tl_mature);
     if (const char *e = std::getenv("E8_TL_ALIGN")) std::sscanf(e, "%d,%lf", &o_.map.tl_align, &o_.map.tl_align_gain);
@@ -1003,6 +1007,9 @@ std::string Estimator::map_summary() const
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
         l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
+        if (o_.map.lba_n_local > 0)
+            l += std::snprintf(b + l, sizeof b - l, ", map local BA: %ld runs, mean %.2f ms, local %.1f fixed %.1f, %ld observations dropped, %ld stale landmarks refreshed", n_lba_,
+                               n_lba_ ? sum_lba_ms_ / n_lba_ : 0.0, n_lba_ ? double(sum_lba_loc_) / n_lba_ : 0.0, n_lba_ ? double(sum_lba_fix_) / n_lba_ : 0.0, sum_lba_drop_, n_lba_stale_);
         if (o_.map.rt_min_obs > 0) {
             long nm = 0;
             for (const auto &p : map_.points()) nm += p.mature;
@@ -1309,7 +1316,10 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
         std::snprintf(buf, sizeof buf, "estimator: marginalization failed (%d), prior dropped\n", mr.status);
         ev_.push_back(buf);
     }
-    if (o_.map.enable && st_ == EstState::VIO) {
+    if (o_.map.enable && st_ == EstState::VIO && n_vio_marg_++ < o_.map.lba_skip) {  // estimate still settling after initialization
+        const long ix = km_.window().front().index;
+        feat_.erase(ix), orbfeat_.erase(ix), xlinks_.erase(ix);
+    } else if (o_.map.enable && st_ == EstState::VIO) {
         const auto &W0 = km_.window().front();
         auto it = feat_.find(W0.index);
         static const std::vector<KfFeat> none;
@@ -1318,8 +1328,60 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
             const MapKf &l = map_.keyframes().back();
             C = l.has_rel ? compose(compose(l.T_wc, l.rel), inverse(W0.T_wc)) : compose(l.T_wc, inverse(l.T_raw));
         }
-        map_.add_keyframe(W0, it != feat_.end() ? it->second : none, km_.landmarks(), assoc_, o_.map.mode == 2 ? &C : nullptr);
-        if (o_.map.cba_cont && km_.window().size() >= 2) map_.set_rel(compose(inverse(W0.T_wc), km_.window()[1].T_wc));
+        const bool lba = o_.map.lba_n_local > 0;
+        if (lba) C = map_.keyframes().empty() ? Pose{{1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 0, 0}} : compose(map_.keyframes().back().T_wc, inverse(map_.keyframes().back().T_raw));
+        long fresh = -1;
+        static thread_local std::unordered_map<int, Landmark> Lr;
+        const std::unordered_map<int, Landmark> *Lp = &km_.landmarks();
+        if (lba && (o_.map.lba_refresh & 2)) {  // the map takes only estimates consistent with the current window poses
+            fresh = km_.window().back().index;
+            Lr = km_.landmarks();
+            n_lba_stale_ += km_.refresh_stale(fresh, &Lr);
+            Lp = &Lr;
+        }
+        if (std::getenv("E8_LBA_DBG")) {  // the window's own residuals: oldest (leaving) and newest keyframe, fresh landmarks only
+            const long nw = km_.window().back().index;
+            auto res = [&](const Keyframe &K, bool fresh_only) {
+                std::vector<double> v;
+                for (const auto &ob : K.obs) {
+                    auto lt = Lp->find(ob.id);
+                    if (lt == Lp->end() || lt->second.n_kf < 2 || (fresh_only && lt->second.last_kf < nw)) continue;
+                    double e[3] = {lt->second.X[0] - K.T_wc.p[0], lt->second.X[1] - K.T_wc.p[1], lt->second.X[2] - K.T_wc.p[2]}, c[3];
+                    g3::mtv(K.T_wc.R, e, c);
+                    if (c[2] < 0.05) continue;
+                    v.push_back(o_.kf.focal * std::hypot(c[0] / c[2] - ob.x, c[1] / c[2] - ob.y));
+                }
+                std::sort(v.begin(), v.end());
+                return std::make_pair(v.size(), v.empty() ? 0.0 : v[v.size() / 2]);
+            };
+            const auto a = res(W0, true), b = res(km_.window().back(), true), c = res(W0, false);
+            std::fprintf(stderr, "winres W0 fresh n %zu p50 %.2f | all n %zu p50 %.2f | newest fresh n %zu p50 %.2f\n", a.first, a.second, c.first, c.second, b.first, b.second);
+        }
+        map_.add_keyframe(W0, it != feat_.end() ? it->second : none, *Lp, assoc_, (o_.map.mode == 2 || lba) ? &C : nullptr,
+                          lba && (o_.map.lba_refresh & 1), fresh);
+        if (std::getenv("E8_LBA_DBG")) {  // right after insertion: map pose vs window pose, map points vs window landmarks
+            const MapKf &mk = map_.keyframes().back();
+            double dp[3] = {mk.T_wc.p[0] - W0.T_wc.p[0], mk.T_wc.p[1] - W0.T_wc.p[1], mk.T_wc.p[2] - W0.T_wc.p[2]};
+            std::vector<double> dx;
+            int nbig = 0;
+            for (size_t i = 0; i < mk.obs.size() && i < W0.obs.size(); i++) {
+                const MapPoint &P = map_.points()[mk.obs[i].pt];
+                auto lt = Lp->find(P.track);
+                if (lt == Lp->end()) continue;
+                double d[3] = {P.X[0] - lt->second.X[0], P.X[1] - lt->second.X[1], P.X[2] - lt->second.X[2]};
+                dx.push_back(g3::norm(d));
+                nbig += dx.back() > 0.05;
+            }
+            std::sort(dx.begin(), dx.end());
+            double RRt[9], oe = 0, cw[3];
+            g3::mmt(W0.T_wc.R, W0.T_wc.R, RRt);
+            for (int a = 0; a < 9; a++) oe = std::max(oe, std::fabs(RRt[a] - (a % 4 == 0 ? 1.0 : 0.0)));
+            g3::log_so3(C.R, cw);
+            std::fprintf(stderr, "mapins orth %.2e C |p| %.4f |w| %.5f ", oe, g3::norm(C.p), g3::norm(cw));
+            std::fprintf(stderr, "mapins dpose %.4f | point-landmark n %zu p50 %.4f p90 %.4f big %d\n", g3::norm(dp), dx.size(), dx.empty() ? 0.0 : dx[dx.size() / 2],
+                         dx.empty() ? 0.0 : dx[dx.size() * 9 / 10], nbig);
+        }
+        if ((o_.map.cba_cont || (lba && o_.map.lba_rel_t > 0)) && km_.window().size() >= 2) map_.set_rel(compose(inverse(W0.T_wc), km_.window()[1].T_wc));
         if (it != feat_.end()) feat_.erase(it);
         if (o_.map.xpts) {
             auto ot = orbfeat_.find(W0.index);
@@ -1334,6 +1396,10 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
         }
         if (o_.map.mode == 2) covis_step(W0.t);
         if (o_.map.rt_min_obs > 0) map_.retriangulate(o_.map, o_.kf.focal, &n_rt_, &n_rt_mat_);
+        if (lba) {
+            Map::LbaStats ls;
+            if (map_.local_ba(o_.map, o_.kf.focal, &ls)) n_lba_++, sum_lba_ms_ += ls.ms, sum_lba_drop_ += ls.dropped, sum_lba_loc_ += ls.local, sum_lba_fix_ += ls.fixed;
+        }
     }
     km_.pop_oldest();
     ks_.erase(ks_.begin());
