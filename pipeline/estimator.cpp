@@ -75,6 +75,12 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
                                   &o_.map.xp_min_par_deg) >= 1;
     o_.map.xp_raw = xp_raw_env_ != 0;
     if (std::getenv("E8_XP_FUSE")) o_.map.xp_fuse = true;
+    if (const char *e = std::getenv("E8_TL"))  // mode 3: radius px, outlier px, min matches, max map points per problem
+        std::sscanf(e, "%f,%f,%d,%d,%f,%d,%d", &o_.map.tl_px, &o_.map.tl_out_px, &o_.map.tl_min, &o_.map.tl_max_pts, &o_.map.tl_pnp_px,
+                    &o_.map.tl_wb, &o_.map.tl_gate);
+    if (o_.map.mode == 3) o_.map.max_map_points = o_.map.tl_max_pts;
+    if (const char *e = std::getenv("E8_TL_NOBS")) o_.map.tl_min_nobs = std::atoi(e);
+    if (const char *e = std::getenv("E8_TL_SMOOTH")) std::sscanf(e, "%lf,%lf", &o_.map.tl_step_m, &o_.map.tl_step_deg);
     if (const char *e = std::getenv("E8_FEATW"))  // experiments: dense KLT max features, min distance px, seconds after init
         std::sscanf(e, "%d,%f,%lf", &feat_max_, &feat_mindist_, &feat_warm_s_);
     if (const char *e = std::getenv("E8_CBC"))  // continuous covis BA: neighbours max, min shared points, mature only, mature n_obs, mature sigma m
@@ -446,9 +452,9 @@ void Estimator::make_feat(const FrameObs &fo)
             ev_.push_back(b);
         }
     }
-    if ((o_.map.v2 || o_.map.xpts) && img_) {  // ORB pyramid detections of this keyframe (matched against the map / extra points)
+    if ((o_.map.v2 || o_.map.xpts || o_.map.mode == 3) && img_) {  // ORB pyramid detections of this keyframe (matched against the map / extra points)
         if (orb2_.empty())
-            orb2_ = o_.map.xpts ? cv::ORB::create(o_.map.xp_features, o_.map.xp_scale, 8) : cv::ORB::create(o_.map.v2_features, o_.map.v2_scale, o_.map.v2_levels);
+            orb2_ = (o_.map.xpts || o_.map.mode == 3) ? cv::ORB::create(o_.map.xp_features, o_.map.xp_scale, 8) : cv::ORB::create(o_.map.v2_features, o_.map.v2_scale, o_.map.v2_levels);
         std::vector<cv::KeyPoint> dk;
         cv::Mat dd;
         orb2_->detectAndCompute(*img_, cv::noArray(), dk, dd);
@@ -495,6 +501,39 @@ void Estimator::map_step(EstFrameOut *out)
         for (const auto &k : W)
             for (const auto &o : k.obs) live[o.id] = 1;
         for (auto it = assoc_.begin(); it != assoc_.end();) it = live.count(it->first) ? std::next(it) : assoc_.erase(it);
+    }
+    if (o_.map.mode == 3) {  // replacement structure: local map tracking into this keyframe
+        auto ot = orbfeat_.find(W.back().index);
+        if (ot == orbfeat_.end() || map_.points().empty()) return;
+        const auto &D = ot->second;
+        std::vector<char> ok(D.size(), 1);
+        const float tr = o_.map.xp_track_px / o_.kf.focal;
+        for (size_t i = 0; i < D.size(); i++)  // detections next to a KLT feature belong to its track
+            for (const auto &ob : W.back().obs)
+                if (std::abs(ob.x - D[i].x) < tr && std::abs(ob.y - D[i].y) < tr) {
+                    ok[i] = 0;
+                    break;
+                }
+        std::vector<std::pair<int, int>> m;
+        int n = map_.track_local(W.back().T_wc, W.back().t, D, ok, km_.landmarks(), o_.map, o_.kf.focal, &m);
+        const int n0 = n;
+        if (n > 0 && o_.map.tl_pnp_px > 0)
+            n = map_.pnp_filter(W.back().T_wc, (unsigned)(W.back().index * 2654435761u), D, cam_, o_.map, o_.map.tl_pnp_px, o_.map.tl_max_dp, o_.map.tl_max_drot, mem_, &m);
+        n_tl_cand_ += n0;
+        auto &mo = mobs_[W.back().index];
+        auto &xl = xlinks_[W.back().index];
+        for (const auto &e : m) {
+            mo.push_back({e.second, D[e.first].x, D[e.first].y}), xl.push_back(e);
+            const MapPoint &p = map_.points()[e.second];
+            char c[200];  // tools/covis_check.py, tag 7
+            std::snprintf(c, sizeof c, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 7\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, D[e.first].x, D[e.first].y);
+            ev_.push_back(c);
+        }
+        n_tl_ += n, n_tl_kf_ += n > 0, n_assoc_try_++;
+        char b[160];
+        std::snprintf(b, sizeof b, "estimator: map track at %.6f: %d observations (%d matches)\n", W.back().t, n, n0);
+        ev_.push_back(b);
+        return;
     }
     auto ft = o_.map.v2 ? orbfeat_.find(W.back().index) : feat_.find(W.back().index);
     if (ft == (o_.map.v2 ? orbfeat_.end() : feat_.end()) || map_.points().empty()) return;
@@ -684,6 +723,29 @@ bool Estimator::corr_update(double t, const AssocStats &st, bool set_target)
     return agree;
 }
 
+void Estimator::absorb_jump(const Pose &Tpre, const Pose &Tpost)
+{
+    // 4-DoF world transform taking the solved pose back onto the pre-solve one, composed into the output correction
+    double Rd[9];
+    g3::mmt(Tpre.R, Tpost.R, Rd);
+    Corr d;
+    d.yaw = std::atan2(Rd[3], Rd[0]);
+    const double cy = std::cos(d.yaw), sy = std::sin(d.yaw);
+    d.t[0] = Tpre.p[0] - (cy * Tpost.p[0] - sy * Tpost.p[1]);
+    d.t[1] = Tpre.p[1] - (sy * Tpost.p[0] + cy * Tpost.p[1]);
+    d.t[2] = Tpre.p[2] - Tpost.p[2];
+    if (!have_corr_) corr_ = Corr(), corr_target_ = Corr();
+    have_corr_ = true;
+    const double cc = std::cos(corr_.yaw), sc = std::sin(corr_.yaw);
+    Corr c;
+    c.yaw = std::remainder(corr_.yaw + d.yaw, 2 * M_PI);
+    c.t[0] = cc * d.t[0] - sc * d.t[1] + corr_.t[0];
+    c.t[1] = sc * d.t[0] + cc * d.t[1] + corr_.t[1];
+    c.t[2] = d.t[2] + corr_.t[2];
+    corr_ = c;
+    n_absorb_++;
+}
+
 void Estimator::corr_apply(EstFrameOut *out)
 {
     if (!out->have_pose) return;
@@ -697,10 +759,11 @@ void Estimator::corr_apply(EstFrameOut *out)
     if (!have_corr_) return;
     // walk toward the target at most step_m / step_deg per m travelled
     const double dyaw = std::remainder(corr_target_.yaw - corr_.yaw, 2 * M_PI);
-    const double my = o_.map.step_deg * M_PI / 180.0 * ds;
+    const bool sm = o_.map.mode == 3 && o_.map.tl_step_m > 0;
+    const double my = (sm ? o_.map.tl_step_deg : o_.map.step_deg) * M_PI / 180.0 * ds;
     corr_.yaw += std::max(-my, std::min(my, dyaw));
     double d[3] = {corr_target_.t[0] - corr_.t[0], corr_target_.t[1] - corr_.t[1], corr_target_.t[2] - corr_.t[2]};
-    const double n = g3::norm(d), mstep = o_.map.step_m * ds, k = n > mstep ? mstep / n : 1.0;
+    const double n = g3::norm(d), mstep = (sm ? o_.map.tl_step_m : o_.map.step_m) * ds, k = n > mstep ? mstep / n : 1.0;
     for (int a = 0; a < 3; a++) corr_.t[a] += k * d[a];
     const double cy = std::cos(corr_.yaw), sy = std::sin(corr_.yaw);
     {  // q = qz(yaw) * q
@@ -761,6 +824,11 @@ std::string Estimator::map_summary() const
                   "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld, proximity links %ld follow %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
                   n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_, n_prox_, n_follow_);
+    if (o_.map.mode == 3) {
+        size_t l = std::strlen(b);
+        l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
+        if (o_.map.tl_step_m > 0) l += std::snprintf(b + l, sizeof b - l, ", %ld output jumps absorbed", n_absorb_);
+    }
     if (o_.map.xpts) {
         const size_t l = std::strlen(b);
         std::snprintf(b + l, sizeof b - l, ", extra points: created %ld projection obs %ld relinked %ld (mean %.2f ms per keyframe)", n_xp_new_, n_xp_proj_, n_xp_link_,
@@ -777,7 +845,7 @@ std::string Estimator::map_summary() const
 bool Estimator::solve(EstFrameOut *out, bool init_ba)
 {
     const auto t0 = std::chrono::steady_clock::now();
-    build_problem(!init_ba && o_.map.mode == 0);  // modes 1, 2: the window never sees the map
+    build_problem(!init_ba && (o_.map.mode == 0 || o_.map.mode == 3));  // modes 1, 2: the window never sees the map
     const int N = (int)km_.window().size();
     BaProblem P;
     fill_problem(&P, N, host_, px_, py_, begin_, okf_, ou_, ov_, imu_, o_.g_norm, R_bc_f_, p_bc_f_, o_.kf.focal,
@@ -872,6 +940,38 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
             }
             e += o_.kf.focal * std::sqrt((x - ou_[m]) * (x - ou_[m]) + (y - ov_[m]) * (y - ov_[m]));
             ne++;
+        }
+        if (pid_[q] < 0 && o_.map.mode == 3) {  // replacement structure: drop the bad observations, write the point back
+            const int mp = -pid_[q] - 1;
+            int good = 0;
+            for (int m = begin_[q]; m < begin_[q + 1]; m++) {
+                float x, y;
+                const bool in = project_norm(W[okf_[m]].T_wc, X, &x, &y);
+                const double em = in ? o_.kf.focal * std::sqrt((x - ou_[m]) * (x - ou_[m]) + (y - ov_[m]) * (y - ov_[m])) : 1e3;
+                if (em <= o_.map.tl_out_px) {
+                    good++;
+                    continue;
+                }
+                auto &v = mobs_[W[okf_[m]].index];
+                for (size_t i = 0; i < v.size(); i++)
+                    if (v[i].mp == mp && v[i].x == ou_[m] && v[i].y == ov_[m]) {
+                        v.erase(v.begin() + i);
+                        n_assoc_drop_++;
+                        break;
+                    }
+                auto &xl = xlinks_[W[okf_[m]].index];
+                for (size_t i = 0; i < xl.size(); i++)
+                    if (xl[i].second == mp) {
+                        xl.erase(xl.begin() + i);
+                        break;
+                    }
+            }
+            if (o_.map.tl_wb && good >= 1 && ne > 0 && e / ne <= 2.0 * o_.map.tl_out_px) {
+                MapPoint &P = map_.points()[mp];
+                for (int a = 0; a < 3; a++) P.X[a] = X[a];
+                n_tl_wb_++;
+            }
+            continue;
         }
         if (pid_[q] < 0) {  // map point: the map is not changed; a bad association is dropped
             if (ne > 0 && e / ne > 3.0) drop_mp.push_back(-pid_[q] - 1);
@@ -1422,7 +1522,10 @@ void Estimator::process_(const cv::Mat &img, double t, const std::vector<ImuSamp
                 f.kf_i = (int)km_.window().size() - 2, f.kf_j = f.kf_i + 1;
                 const bool pre_ok = ih_.preintegrate(t_prev, t, ks_[f.kf_i].ba, ks_[f.kf_i].bg, noise_, &f.pre);
                 if (pre_ok) imu_.push_back(f);
-                if (!pre_ok || !solve(out, false) || !sane()) {
+                const Pose Tpre = km_.window().back().T_wc;
+                const bool solved = pre_ok && solve(out, false);
+                if (solved && o_.map.mode == 3 && nmap_ > 0 && o_.map.tl_step_m > 0) absorb_jump(Tpre, km_.window().back().T_wc);
+                if (!solved || !sane()) {
                     char why[160];
                     double vmax = 0, amax = 0, gmax = 0;
                     for (const auto &k : ks_) {

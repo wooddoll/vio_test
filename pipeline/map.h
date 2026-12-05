@@ -142,7 +142,24 @@ struct MapOptions {
     float xp_epi_px = 2.0f, xp_reproj_px = 2.0f, xp_proj_px = 4.0f, xp_track_px = 3.0f;
     float xp_min_par_deg = 1.5f, xp_scale = 1.2f;
     bool xp_raw = true;
-    bool xp_fuse = false;  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
+    bool xp_fuse = false;
+    // mode 3 (replacement structure, user decision 2026-12-05): the window BA holds the map. At every
+    // keyframe the points of nearby map keyframes (older than min_age_s) are projected with the solved
+    // pose and matched to the keyframe's ORB detections (not next to a KLT track): radius tl_px (times
+    // the octave scale), Hamming, ratio. The matches are observations of the map points in that
+    // keyframe; the window BA solves them with the map keyframes fixed (core kf_fixed) and the points'
+    // inverse depths free, writes the refined points back, and drops observations above tl_out_px.
+    float tl_px = 10.0f, tl_out_px = 3.0f;
+    int tl_min = 10;          // fewer matches in a keyframe: none are kept
+    int tl_max_pts = 120;
+    float tl_pnp_px = 2.0f;   // PnP RANSAC gate of the matches (0: off); pose within tl_max_dp / tl_max_drot of the VIO pose
+    double tl_max_dp = 0.3, tl_max_drot = 3.0;
+    int tl_wb = 1;
+    int tl_gate = 0;
+    // output smoothing (mode 3): the move of the newest keyframe in a solve with map points is taken into
+    // the output correction and walked back to the identity at tl_step_m / tl_step_deg per m travelled (0: off)
+    double tl_step_m = 0.0, tl_step_deg = 0.0;
+    int tl_min_nobs = 0;      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
     // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when
@@ -207,6 +224,13 @@ public:
                    std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *out, AssocStats *st,
                    std::vector<std::string> *cand_log = nullptr) const;
     const std::vector<MapKf> &keyframes() const { return kf_; }
+    // mode 3: local map tracking (see MapOptions); out: (detection index, map point)
+    int track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det, const std::vector<char> &det_ok,
+                    const std::unordered_map<int, Landmark> &L, const MapOptions &o, float focal, std::vector<std::pair<int, int>> *out) const;
+    // keep the PnP RANSAC inliers of (detection, map point) matches whose pose agrees with T (dp m, drot deg);
+    // all dropped when the PnP is rejected. Returns the inliers kept.
+    int pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,
+                   double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m) const;
     void set_rel(const Pose &rel) { if (!kf_.empty()) kf_.back().rel = rel, kf_.back().has_rel = true; }
     // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
     // to out, skipping tracks in skip and map points already in out

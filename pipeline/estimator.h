@@ -131,7 +131,8 @@ private:
     bool corr_update(double t, const AssocStats &st, bool set_target);  // agreement of two accepted PnP poses (mode 1: sets the target)
     Pose corr_pose() const;                                             // map frame <- raw (current target)
     void covis_step(double t);                                          // mode 2: covis BA after a keyframe entered the map
-    void corr_apply(EstFrameOut *out);                 // map mode 1: rate-limited correction of the output
+    void corr_apply(EstFrameOut *out);
+    void absorb_jump(const Pose &Tpre, const Pose &Tpost);  // map mode 3 output smoothing                 // map mode 1: rate-limited correction of the output
     bool try_init(double t);
     bool try_static_init(double t, const FrameObs &fo);
     bool imu_still(double t, double window, double *acc_std, double *gyr_std, double ma[3], double mg[3]) const;
@@ -219,6 +220,7 @@ private:
     double sum_cbc_ms_ = 0, max_cbc_ms_ = 0;
     int mat_only_env_ = 0;
     int xp_raw_env_ = 1;
+    long n_tl_ = 0, n_tl_kf_ = 0, n_tl_wb_ = 0, n_tl_cand_ = 0, n_absorb_ = 0;
     std::unordered_map<long, std::vector<std::pair<int, int>>> xlinks_;  // window keyframe -> (ORB detection, map point) relinks
     long n_xp_proj_ = 0, n_xp_new_ = 0, n_xp_link_ = 0, n_xp_ = 0;
     double sum_xp_ms_ = 0;

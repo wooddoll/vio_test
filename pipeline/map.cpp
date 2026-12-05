@@ -11,6 +11,7 @@
 #include "vio/arena.h"
 #include "vio/hamming.h"
 #include "vio/pnp.h"
+#include "vio/pose_only.h"
 
 namespace vio {
 namespace pipe {
@@ -393,6 +394,141 @@ void Map::extra_step(std::vector<KfFeat> &&det, const std::vector<std::pair<int,
         std::vector<int>().swap(kf_[drop].det_pt);
     }
     st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
+}
+
+int Map::track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det, const std::vector<char> &det_ok,
+                     const std::unordered_map<int, Landmark> &L, const MapOptions &o, float focal, std::vector<std::pair<int, int>> *out) const
+{
+    out->clear();
+    if (det.empty() || pt_.empty()) return 0;
+    const double cz[3] = {T.R[2], T.R[5], T.R[8]};
+    std::vector<char> seen(pt_.size(), 0);
+    const float cell = 32.0f / focal;
+    std::unordered_map<long, std::vector<int>> grid;
+    for (size_t i = 0; i < det.size(); i++)
+        if (det_ok[i]) grid[(long)std::floor(det[i].x / cell) * 100003L + (long)std::floor(det[i].y / cell)].push_back((int)i);
+    std::vector<int> best_pt(det.size(), -1), best_d(det.size(), 1 << 20);
+    for (const auto &k : kf_) {
+        if (t_cur - k.t < o.min_age_s) continue;
+        const double d[3] = {k.T_wc.p[0] - T.p[0], k.T_wc.p[1] - T.p[1], k.T_wc.p[2] - T.p[2]};
+        const double hz[3] = {k.T_wc.R[2], k.T_wc.R[5], k.T_wc.R[8]};
+        if (g3::norm(d) > o.radius_m || cz[0] * hz[0] + cz[1] * hz[1] + cz[2] * hz[2] < 0.5) continue;
+        for (const auto &ob : k.obs) {
+            if (seen[ob.pt]) continue;
+            seen[ob.pt] = 1;
+            const MapPoint &p = pt_[ob.pt];
+            if (!p.has_desc || L.count(p.track) || p.n_obs < o.tl_min_nobs) continue;  // its KLT track is still a window landmark
+            double e[3] = {p.X[0] - T.p[0], p.X[1] - T.p[1], p.X[2] - T.p[2]}, Xc[3];
+            g3::mtv(T.R, e, Xc);
+            if (Xc[2] < 0.1) continue;
+            const float x = (float)(Xc[0] / Xc[2]), y = (float)(Xc[1] / Xc[2]);
+            int b1 = 1 << 20, b2 = 1 << 20, bi = -1;
+            const long cx = (long)std::floor(x / cell), cy = (long)std::floor(y / cell);
+            for (long gx = cx - 1; gx <= cx + 1; gx++)
+                for (long gy = cy - 1; gy <= cy + 1; gy++) {
+                    auto it = grid.find(gx * 100003L + gy);
+                    if (it == grid.end()) continue;
+                    for (int i : it->second) {
+                        const KfFeat &f = det[i];
+                        const float r = o.tl_px / focal * std::pow(o.xp_scale, (float)f.octave);
+                        if (std::abs(f.x - x) > r || std::abs(f.y - y) > r) continue;
+                        const int h = vio_hamming256(p.desc.data(), f.desc.data());
+                        if (h < b1) b2 = b1, b1 = h, bi = i;
+                        else if (h < b2) b2 = h;
+                    }
+                }
+            if (bi < 0 || b1 > o.xp_hamming || (b2 < (1 << 20) && b1 > o.xp_ratio * b2)) continue;
+            if (b1 < best_d[bi]) best_d[bi] = b1, best_pt[bi] = ob.pt;
+        }
+    }
+    for (size_t i = 0; i < det.size(); i++)
+        if (best_pt[i] >= 0) out->push_back({(int)i, best_pt[i]});
+    if ((int)out->size() < o.tl_min) out->clear();
+    return (int)out->size();
+}
+
+int Map::pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,
+                    double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m) const
+{
+    const int n = (int)m->size();
+    if (n < std::max(o.tl_min, 6)) {
+        m->clear();
+        return 0;
+    }
+    std::vector<float> fx(n), fy(n), fz(n), X(n), Y(n), Z(n), u(n), v(n);
+    for (int i = 0; i < n; i++) {
+        const KfFeat &f = det[(*m)[i].first];
+        const float nn = std::sqrt(f.x * f.x + f.y * f.y + 1.0f);
+        fx[i] = f.x / nn, fy[i] = f.y / nn, fz[i] = 1.0f / nn;
+        const MapPoint &p = pt_[(*m)[i].second];
+        X[i] = p.X[0], Y[i] = p.X[1], Z[i] = p.X[2];
+        u[i] = f.u, v[i] = f.v;
+    }
+    if (o.tl_gate == 1) {  // pose-only GN from the VIO pose, outliers above thr_px, pose within the drift bound
+        const float I3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, z3[3] = {0, 0, 0};
+        float R[9], pw[3];
+        for (int i = 0; i < 9; i++) R[i] = (float)T.R[i];
+        for (int i = 0; i < 3; i++) pw[i] = (float)T.p[i];
+        PoOptions po;
+        vio_po_default_options(&po);
+        po.outlier_px = thr_px;
+        po.huber_px = thr_px;
+        PoReport rep;
+        std::vector<unsigned char> inl(n, 0);
+        VioArena arena;
+        vio_arena_init(&arena, mem.data(), mem.size());
+        int st = vio_pose_only(&cam, I3, z3, n, X.data(), Y.data(), Z.data(), u.data(), v.data(), nullptr, R, pw, inl.data(), &arena, &po, &rep);
+        int ni = 0;
+        for (int i = 0; i < n; i++) ni += inl[i];
+        bool ok = st == 0 && rep.status == 0 && ni >= std::max(o.tl_min, 6);
+        double dpn = 0, dr = 0;
+        if (ok) {
+            double Rd[9], Rr[9], w[3];
+            for (int i = 0; i < 9; i++) Rd[i] = R[i];
+            g3::mtm(T.R, Rd, Rr);
+            g3::log_so3(Rr, w);
+            const double dp[3] = {pw[0] - T.p[0], pw[1] - T.p[1], pw[2] - T.p[2]};
+            dpn = g3::norm(dp), dr = g3::norm(w) * 180.0 / M_PI;
+            ok = dpn <= max_dp && dr <= max_drot_deg;
+        }
+        if (std::getenv("E8_TL_DBG")) std::fprintf(stderr, "tldbg po n %d inl %d dp %.3f drot %.2f rms %.2f ok %d\n", n, ni, dpn, dr, rep.final_rms, ok);
+        std::vector<std::pair<int, int>> keep;
+        if (ok)
+            for (int i = 0; i < n; i++)
+                if (inl[i]) keep.push_back((*m)[i]);
+        m->swap(keep);
+        return (int)m->size();
+    }
+    const float up_c[3] = {(float)T.R[6], (float)T.R[7], (float)T.R[8]};
+    PnpOptions po;
+    vio_pnp_default_options(&po, cam.fx);
+    po.min_inliers = std::max(o.tl_min, 6);
+    po.thr = thr_px / cam.fx;
+    po.seed = seed;
+    PnpReport rep;
+    float Rw[9], pw[3];
+    std::vector<unsigned char> inl(n, 0);
+    VioArena arena;
+    vio_arena_init(&arena, mem.data(), mem.size());
+    vio_pnp_ransac_up(n, fx.data(), fy.data(), fz.data(), X.data(), Y.data(), Z.data(), up_c, &cam, u.data(), v.data(), Rw, pw, inl.data(), &arena,
+                      &po, &rep);
+    bool ok = rep.status == 0 && rep.accepted;
+    if (ok) {
+        double Rd[9], Rr[9], w[3];
+        for (int i = 0; i < 9; i++) Rd[i] = Rw[i];
+        g3::mtm(T.R, Rd, Rr);
+        g3::log_so3(Rr, w);
+        const double dp[3] = {pw[0] - T.p[0], pw[1] - T.p[1], pw[2] - T.p[2]};
+        ok = g3::norm(dp) <= max_dp && g3::norm(w) * 180.0 / M_PI <= max_drot_deg;
+        if (std::getenv("E8_TL_DBG")) std::fprintf(stderr, "tldbg n %d inl %d dp %.3f drot %.2f ok %d\n", n, rep.inliers, g3::norm(dp), g3::norm(w) * 180.0 / M_PI, ok);
+    } else if (std::getenv("E8_TL_DBG"))
+        std::fprintf(stderr, "tldbg n %d status %d accepted %d reason %d ransac %d\n", n, rep.status, rep.accepted, rep.reject_reason, rep.ransac_inliers);
+    std::vector<std::pair<int, int>> keep;
+    if (ok)
+        for (int i = 0; i < n; i++)
+            if (inl[i]) keep.push_back((*m)[i]);
+    m->swap(keep);
+    return (int)m->size();
 }
 
 bool Map::covis_core(const MapOptions &o, float focal, CovisStats *st)
