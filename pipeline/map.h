@@ -44,6 +44,8 @@ struct MapKf {
     double t;
     Pose T_wc;   // map frame (mode 2: the raw pose through the map correction at insertion, then covis BA)
     Pose T_raw;  // raw VIO pose when it left the window
+    Pose rel;    // raw relative pose to the next window keyframe, from the same window solution (continuous mode)
+    bool has_rel = false;
     std::vector<MapKfObs> obs;
     std::vector<KfFeat> det;  // extra points: ORB detections (kept while the keyframe is among the newest)
     std::vector<int> det_pt;  // map point of each detection, -1 free, -2 next to a KLT track
@@ -139,7 +141,8 @@ struct MapOptions {
     float xp_ratio = 0.8f;
     float xp_epi_px = 2.0f, xp_reproj_px = 2.0f, xp_proj_px = 4.0f, xp_track_px = 3.0f;
     float xp_min_par_deg = 1.5f, xp_scale = 1.2f;
-    bool xp_raw = true;  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
+    bool xp_raw = true;
+    bool xp_fuse = false;  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
     // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when
@@ -204,6 +207,7 @@ public:
                    std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *out, AssocStats *st,
                    std::vector<std::string> *cand_log = nullptr) const;
     const std::vector<MapKf> &keyframes() const { return kf_; }
+    void set_rel(const Pose &rel) { if (!kf_.empty()) kf_.back().rel = rel, kf_.back().has_rel = true; }
     // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
     // to out, skipping tracks in skip and map points already in out
     int proximity(const Pose &T, double t_cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,

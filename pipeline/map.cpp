@@ -300,7 +300,8 @@ void Map::extra_step(std::vector<KfFeat> &&det, const std::vector<std::pair<int,
         // world bearings of m's free detections
         std::vector<int> fm;
         std::vector<std::array<double, 3>> wm;
-        for (size_t j = 0; j < Mk.det.size(); j++) {  // all detections compete (a used partner must not leave a wrong one to win)
+        for (size_t j = 0; j < Mk.det.size(); j++) {  // xp_fuse: all detections compete (a used partner must not leave a wrong one to win)
+            if (!o.xp_fuse && Mk.det_pt[j] != -1) continue;
             const double b[3] = {Mk.det[j].x, Mk.det[j].y, 1.0};
             std::array<double, 3> w;
             g3::mv(Tm.R, b, w.data());
@@ -487,6 +488,10 @@ bool Map::covis_core(const MapOptions &o, float focal, CovisStats *st)
         for (int a = 0; a < 3; a++) X[j][a] = pt_[pts[j]].X[a];
     std::vector<Pose> M(F > 0 ? F - 1 : 0);  // raw relative poses
     for (int f = 0; f + 1 < F; f++) {
+        if (kf_[f0 + f].has_rel) {  // relative motion from one window solution (raw poses of consecutive map keyframes come from two)
+            M[f] = kf_[f0 + f].rel;
+            continue;
+        }
         const Pose &A = kf_[f0 + f].T_raw, &B = kf_[f0 + f + 1].T_raw;
         g3::mtm(A.R, B.R, M[f].R);
         double d[3] = {B.p[0] - A.p[0], B.p[1] - A.p[1], B.p[2] - A.p[2]};
@@ -520,6 +525,29 @@ bool Map::covis_core(const MapOptions &o, float focal, CovisStats *st)
     double lambda = 1e-4;
     double c_cur = cost(T, X);
     st->cost0 = c_cur;
+    static const bool cdbg0 = std::getenv("E8_WB_DBG") != nullptr;
+    if (cdbg0 && o.cba_cont) {  // where the starting cost sits: observations of the newest keyframe, other free, fixed; priors
+        double cn = 0, cf = 0, cx = 0, cpr = 0;
+        int nn = 0, nf = 0, nx = 0;
+        for (const auto &ob : obs) {
+            if (nobs[ob.lp] < 2) continue;
+            const Pose &Pk = pose_of(T, ob.kf);
+            double d[3] = {X[ob.lp][0] - Pk.p[0], X[ob.lp][1] - Pk.p[1], X[ob.lp][2] - Pk.p[2]}, Xc[3];
+            g3::mtv(Pk.R, d, Xc);
+            const double e2 = Xc[2] > 1e-3 ? wo * (std::pow(Xc[0] / Xc[2] - ob.x, 2) + std::pow(Xc[1] / Xc[2] - ob.y, 2)) : 1e4;
+            const double c = std::min(e2, 100.0);
+            if (ob.kf == K - 1) cn += c, nn++;
+            else if (ob.free) cf += c, nf++;
+            else cx += c, nx++;
+        }
+        for (int f = 0; f + 1 < F; f++) {
+            double r[6];
+            prior_res(T[f], T[f + 1], M[f], r);
+            cpr += wr * (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) + wp * (r[3] * r[3] + r[4] * r[4] + r[5] * r[5]);
+        }
+        std::fprintf(stderr, "c0dbg t %.3f newest %d %.1f px2/obs, free %d %.2f, fixed %d %.2f, prior %.1f\n", kf_[K - 1].t, nn, cn / std::max(nn, 1), nf,
+                     cf / std::max(nf, 1), nx, cx / std::max(nx, 1), cpr);
+    }
     const size_t P = pts.size();
     bool have_cov = false;
     std::vector<std::array<double, 9>> Hinv_fin;

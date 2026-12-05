@@ -74,6 +74,7 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         o_.map.xpts = std::sscanf(e, "%d,%d,%d,%d,%d,%f", &o_.map.xp_features, &o_.map.xp_prev, &o_.map.xp_proj_kf, &o_.map.xp_hamming, &xp_raw_env_,
                                   &o_.map.xp_min_par_deg) >= 1;
     o_.map.xp_raw = xp_raw_env_ != 0;
+    if (std::getenv("E8_XP_FUSE")) o_.map.xp_fuse = true;
     if (const char *e = std::getenv("E8_FEATW"))  // experiments: dense KLT max features, min distance px, seconds after init
         std::sscanf(e, "%d,%f,%lf", &feat_max_, &feat_mindist_, &feat_warm_s_);
     if (const char *e = std::getenv("E8_CBC"))  // continuous covis BA: neighbours max, min shared points, mature only, mature n_obs, mature sigma m
@@ -1015,11 +1016,12 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
         auto it = feat_.find(W0.index);
         static const std::vector<KfFeat> none;
         Pose C = corr_pose();
-        if (o_.map.cba_cont && !map_.keyframes().empty()) {  // continue the refined map: raw motion since the last map keyframe
+        if (o_.map.cba_cont && !map_.keyframes().empty()) {  // continue the refined map: relative motion stored when the last map keyframe left
             const MapKf &l = map_.keyframes().back();
-            C = compose(l.T_wc, inverse(l.T_raw));
+            C = l.has_rel ? compose(compose(l.T_wc, l.rel), inverse(W0.T_wc)) : compose(l.T_wc, inverse(l.T_raw));
         }
         map_.add_keyframe(W0, it != feat_.end() ? it->second : none, km_.landmarks(), assoc_, o_.map.mode == 2 ? &C : nullptr);
+        if (o_.map.cba_cont && km_.window().size() >= 2) map_.set_rel(compose(inverse(W0.T_wc), km_.window()[1].T_wc));
         if (it != feat_.end()) feat_.erase(it);
         if (o_.map.xpts) {
             auto ot = orbfeat_.find(W0.index);
