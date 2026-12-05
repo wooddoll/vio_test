@@ -167,6 +167,7 @@ struct MapOptions {
     // multi-view map points (considerations 2-3): the point's observations in other map keyframes enter the
     // window BA as fixed observations; tl_mv_min = fixed views (host included) a point needs, 0: off (host only)
     int tl_mv_min = 0, tl_mv_max = 4;
+    int tl_rehost = 0;        // 1: map points are hosted in their oldest observing window keyframe; every map keyframe view is a residual
     int tl_mv_prior = 0;      // 1: fixed views only from observations not in the marginalization prior (instead of min_age_s)
     int tl_gauge = 0;
     double tl_align_gain = 1.0;  // low-pass gain of the alignment update (1: the last PnP)

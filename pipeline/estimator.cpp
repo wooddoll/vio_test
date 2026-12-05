@@ -82,6 +82,7 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_RT"))  // re-triangulation: min inlier views, min parallax deg, max px, max sigma m; tracking mature only
         std::sscanf(e, "%d,%lf,%lf,%lf,%d", &o_.map.rt_min_obs, &o_.map.rt_min_par_deg, &o_.map.rt_max_px, &o_.map.rt_max_sig, &o_.map.tl_mature);
     if (const char *e = std::getenv("E8_TL_ALIGN")) std::sscanf(e, "%d,%lf", &o_.map.tl_align, &o_.map.tl_align_gain);
+    if (const char *e = std::getenv("E8_TL_REHOST")) o_.map.tl_rehost = std::atoi(e);
     if (const char *e = std::getenv("E8_TL_GAUGE")) o_.map.tl_gauge = std::atoi(e);
     if (const char *e = std::getenv("E8_TL_MV")) std::sscanf(e, "%d,%d,%d", &o_.map.tl_mv_min, &o_.map.tl_mv_max, &o_.map.tl_mv_prior);
     if (const char *e = std::getenv("E8_TL_NOBS")) o_.map.tl_min_nobs = std::atoi(e);
@@ -359,6 +360,28 @@ void Estimator::build_problem(bool with_map)
             }
             if ((int)fv.size() < o_.map.tl_mv_min) continue;
             if ((int)fv.size() > o_.map.tl_mv_max) fv.resize(o_.map.tl_mv_max);
+            if (o_.map.tl_rehost) {  // host in the oldest observing window keyframe (free pose): no fixed view is a hard constraint
+                const auto &vs = mviews[e.first];
+                const int hk = vs[0].k;
+                const Pose &Th = W[hk].T_wc;
+                double Xa[3];
+                map_x(q.X, Xa);
+                double d[3] = {Xa[0] - Th.p[0], Xa[1] - Th.p[1], Xa[2] - Th.p[2]}, cpt[3];
+                g3::mtv(Th.R, d, cpt);
+                if (!(cpt[2] > 0.05)) continue;
+                host_.push_back((uint8_t)hk);
+                px_.push_back(vs[0].x), py_.push_back(vs[0].y);
+                rho_.push_back((float)(1.0 / cpt[2]));
+                pid_.push_back(-(e.first + 1));
+                const int nfix = std::min((int)fv.size(), VIO_MAX_OBS_PER_POINT - 1);
+                for (int i = 0; i < nfix; i++) okf_.push_back((uint8_t)fv[i][0]), ou_.push_back(fv[i][1]), ov_.push_back(fv[i][2]);
+                const int room = VIO_MAX_OBS_PER_POINT - nfix;
+                const size_t m0 = std::max<size_t>(1, (int)vs.size() - 1 > room ? vs.size() - room : 1);
+                for (size_t m = m0; m < vs.size(); m++) okf_.push_back((uint8_t)vs[m].k), ou_.push_back(vs[m].x), ov_.push_back(vs[m].y);
+                begin_.push_back((int32_t)okf_.size());
+                n_mv_pts_++, n_mv_obs_ += nfix;
+                continue;
+            }
             const int hs = (int)fv[0][0];
             const Pose Th = map_kf(map_host_[hs - N]);
             double Xa[3];
