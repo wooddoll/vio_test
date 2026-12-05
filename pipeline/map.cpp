@@ -450,7 +450,8 @@ int Map::track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det
 }
 
 int Map::pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,
-                    double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m) const
+                    double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m,
+                    Pose *T_out) const
 {
     const int n = (int)m->size();
     if (n < std::max(o.tl_min, 6)) {
@@ -494,6 +495,8 @@ int Map::pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det
             ok = dpn <= max_dp && dr <= max_drot_deg;
         }
         if (std::getenv("E8_TL_DBG")) std::fprintf(stderr, "tldbg po n %d inl %d dp %.3f drot %.2f rms %.2f ok %d\n", n, ni, dpn, dr, rep.final_rms, ok);
+        if (ok && T_out)
+            for (int i = 0; i < 9; i++) T_out->R[i] = R[i], T_out->p[i % 3] = pw[i % 3];
         std::vector<std::pair<int, int>> keep;
         if (ok)
             for (int i = 0; i < n; i++)
@@ -522,6 +525,8 @@ int Map::pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det
         g3::log_so3(Rr, w);
         const double dp[3] = {pw[0] - T.p[0], pw[1] - T.p[1], pw[2] - T.p[2]};
         ok = g3::norm(dp) <= max_dp && g3::norm(w) * 180.0 / M_PI <= max_drot_deg;
+        if (ok && T_out)
+            for (int i = 0; i < 9; i++) T_out->R[i] = Rw[i], T_out->p[i % 3] = pw[i % 3];
         if (std::getenv("E8_TL_DBG")) std::fprintf(stderr, "tldbg n %d inl %d dp %.3f drot %.2f ok %d\n", n, rep.inliers, g3::norm(dp), g3::norm(w) * 180.0 / M_PI, ok);
     } else if (std::getenv("E8_TL_DBG"))
         std::fprintf(stderr, "tldbg n %d status %d accepted %d reason %d ransac %d\n", n, rep.status, rep.accepted, rep.reject_reason, rep.ransac_inliers);

@@ -79,6 +79,7 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         std::sscanf(e, "%f,%f,%d,%d,%f,%d,%d", &o_.map.tl_px, &o_.map.tl_out_px, &o_.map.tl_min, &o_.map.tl_max_pts, &o_.map.tl_pnp_px,
                     &o_.map.tl_wb, &o_.map.tl_gate);
     if (o_.map.mode == 3) o_.map.max_map_points = o_.map.tl_max_pts;
+    if (const char *e = std::getenv("E8_TL_ALIGN")) std::sscanf(e, "%d,%lf", &o_.map.tl_align, &o_.map.tl_align_gain);
     if (const char *e = std::getenv("E8_TL_GAUGE")) o_.map.tl_gauge = std::atoi(e);
     if (const char *e = std::getenv("E8_TL_MV")) std::sscanf(e, "%d,%d,%d", &o_.map.tl_mv_min, &o_.map.tl_mv_max, &o_.map.tl_mv_prior);
     if (const char *e = std::getenv("E8_TL_NOBS")) o_.map.tl_min_nobs = std::atoi(e);
@@ -357,8 +358,10 @@ void Estimator::build_problem(bool with_map)
             if ((int)fv.size() < o_.map.tl_mv_min) continue;
             if ((int)fv.size() > o_.map.tl_mv_max) fv.resize(o_.map.tl_mv_max);
             const int hs = (int)fv[0][0];
-            const Pose &Th = MK[map_host_[hs - N]].T_wc;
-            double d[3] = {q.X[0] - Th.p[0], q.X[1] - Th.p[1], q.X[2] - Th.p[2]}, cpt[3];
+            const Pose Th = map_kf(map_host_[hs - N]);
+            double Xa[3];
+            map_x(q.X, Xa);
+            double d[3] = {Xa[0] - Th.p[0], Xa[1] - Th.p[1], Xa[2] - Th.p[2]}, cpt[3];
             g3::mtv(Th.R, d, cpt);
             if (!(cpt[2] > 0.05)) continue;
             host_.push_back((uint8_t)hs);
@@ -383,6 +386,14 @@ void Estimator::build_problem(bool with_map)
             n_mv_pts_++, n_mv_obs_ += nfix;
         }
         nmap_ = (int)map_host_.size();
+        if (std::getenv("E8_TL_DBG") && nmap_ > 0) {
+            std::string l = "mvkf " + std::to_string(W.back().t);
+            int npts = 0;
+            for (int q : pid_) npts += q < 0;
+            l += " pts " + std::to_string(npts) + " kf";
+            for (int k : map_host_) l += " " + std::to_string(MK[k].t);
+            std::fprintf(stderr, "%s\n", l.c_str());
+        }
     } else if (use_map && !mviews.empty()) {
         std::unordered_map<int, int> per_host;
         for (const auto &e : mviews) per_host[map_.points()[e.first].host] += (int)e.second.size();
@@ -401,8 +412,10 @@ void Estimator::build_problem(bool with_map)
         for (const auto &e : mp) {
             if ((int)host_.size() >= VIO_MAX_LANDMARKS) break;
             const MapPoint &q = map_.points()[e.first];
-            const Pose &Th = map_.keyframes()[q.host].T_wc;
-            double d[3] = {q.X[0] - Th.p[0], q.X[1] - Th.p[1], q.X[2] - Th.p[2]}, cpt[3];
+            const Pose Th = map_kf(q.host);
+            double Xa[3];
+            map_x(q.X, Xa);
+            double d[3] = {Xa[0] - Th.p[0], Xa[1] - Th.p[1], Xa[2] - Th.p[2]}, cpt[3];
             g3::mtv(Th.R, d, cpt);
             if (!(cpt[2] > 0.05)) continue;
             host_.push_back((uint8_t)slot[q.host]);
@@ -419,7 +432,7 @@ void Estimator::build_problem(bool with_map)
     kf_fixed_.assign(N + nmap_, 0);
     for (int j = 0; j < nmap_; j++) {
         kf_fixed_[N + j] = 1;
-        const Pose &T = map_.keyframes()[map_host_[j]].T_wc;
+        const Pose T = map_kf(map_host_[j]);
         double t[3];
         for (int i = 0; i < 9; i++) bs_.R[N + j][i] = (float)T.R[3 * (i % 3) + i / 3];
         g3::mtv(T.R, T.p, t);
@@ -478,17 +491,41 @@ bool Estimator::debug_at(double t) const
     return false;
 }
 
+Pose Estimator::map_kf(int k) const
+{
+    const Pose &T = map_.keyframes()[k].T_wc;
+    if (!(o_.map.tl_align && have_md_)) return T;
+    const double c = std::cos(md_yaw_), sn = std::sin(md_yaw_), Rz[9] = {c, -sn, 0, sn, c, 0, 0, 0, 1};
+    Pose A;
+    g3::mm(Rz, T.R, A.R);
+    g3::mv(Rz, T.p, A.p);
+    for (int a = 0; a < 3; a++) A.p[a] += md_t_[a];
+    return A;
+}
+
+void Estimator::map_x(const float *X, double *Y) const
+{
+    if (!(o_.map.tl_align && have_md_)) {
+        for (int a = 0; a < 3; a++) Y[a] = X[a];
+        return;
+    }
+    const double c = std::cos(md_yaw_), sn = std::sin(md_yaw_);
+    Y[0] = c * X[0] - sn * X[1] + md_t_[0];
+    Y[1] = sn * X[0] + c * X[1] + md_t_[1];
+    Y[2] = X[2] + md_t_[2];
+}
+
 Pose Estimator::kf_pose(int k) const
 {
     const int N = (int)km_.window().size();
-    return k < N ? km_.window()[k].T_wc : map_.keyframes()[map_host_[k - N]].T_wc;
+    return k < N ? km_.window()[k].T_wc : map_kf(map_host_[k - N]);
 }
 
 Pose Estimator::host_pose(int q) const
 {
     const int h = host_[q];
     const int N = (int)km_.window().size();
-    return h < N ? km_.window()[h].T_wc : map_.keyframes()[map_host_[h - N]].T_wc;
+    return h < N ? km_.window()[h].T_wc : map_kf(map_host_[h - N]);
 }
 
 void Estimator::make_feat(const FrameObs &fo)
@@ -608,10 +645,31 @@ void Estimator::map_step(EstFrameOut *out)
                     break;
                 }
         std::vector<std::pair<int, int>> m;
-        int n = map_.track_local(W.back().T_wc, W.back().t, D, ok, km_.landmarks(), o_.map, o_.kf.focal, &m);
+        Pose Tm = W.back().T_wc;  // the VIO pose in the map frame (through the alignment)
+        if (o_.map.tl_align && have_md_) {
+            const double c = std::cos(md_yaw_), sn = std::sin(md_yaw_), RzT[9] = {c, sn, 0, -sn, c, 0, 0, 0, 1};
+            const double d[3] = {W.back().T_wc.p[0] - md_t_[0], W.back().T_wc.p[1] - md_t_[1], W.back().T_wc.p[2] - md_t_[2]};
+            g3::mm(RzT, W.back().T_wc.R, Tm.R);
+            g3::mv(RzT, d, Tm.p);
+        }
+        int n = map_.track_local(Tm, W.back().t, D, ok, km_.landmarks(), o_.map, o_.kf.focal, &m);
         const int n0 = n;
+        Pose Tp;
         if (n > 0 && o_.map.tl_pnp_px > 0)
-            n = map_.pnp_filter(W.back().T_wc, (unsigned)(W.back().index * 2654435761u), D, cam_, o_.map, o_.map.tl_pnp_px, o_.map.tl_max_dp, o_.map.tl_max_drot, mem_, &m);
+            n = map_.pnp_filter(Tm, (unsigned)(W.back().index * 2654435761u), D, cam_, o_.map, o_.map.tl_pnp_px, o_.map.tl_max_dp, o_.map.tl_max_drot, mem_, &m, &Tp);
+        if (n > 0 && o_.map.tl_align && o_.map.tl_pnp_px > 0) {  // window <- map from the accepted PnP pose: T_vio = Dm T_pnp
+            const Pose &T = W.back().T_wc;
+            double Rd[9];
+            g3::mmt(T.R, Tp.R, Rd);
+            const double yaw = std::atan2(Rd[3], Rd[0]);
+            const double c = std::cos(yaw), sn = std::sin(yaw);
+            const double t[3] = {T.p[0] - (c * Tp.p[0] - sn * Tp.p[1]), T.p[1] - (sn * Tp.p[0] + c * Tp.p[1]), T.p[2] - Tp.p[2]};
+            const double g = have_md_ ? o_.map.tl_align_gain : 1.0;
+            md_yaw_ += g * std::remainder(yaw - md_yaw_, 2 * M_PI);
+            for (int a = 0; a < 3; a++) md_t_[a] += g * (t[a] - md_t_[a]);
+            have_md_ = true;
+            n_md_++;
+        }
         n_tl_cand_ += n0;
         auto &mo = mobs_[W.back().index];
         auto &xl = xlinks_[W.back().index];
@@ -920,6 +978,7 @@ std::string Estimator::map_summary() const
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
         l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
+        if (o_.map.tl_align) l += std::snprintf(b + l, sizeof b - l, ", alignment: %ld updates, last yaw %.2f deg t %.3f %.3f %.3f", n_md_, md_yaw_ * 180.0 / M_PI, md_t_[0], md_t_[1], md_t_[2]);
         if (o_.map.tl_mv_min > 0) l += std::snprintf(b + l, sizeof b - l, ", multi-view: %ld point solves with %ld fixed map observations", n_mv_pts_, n_mv_obs_);
         if (o_.map.tl_step_m > 0) l += std::snprintf(b + l, sizeof b - l, ", %ld output jumps absorbed", n_absorb_);
     }
@@ -1072,7 +1131,12 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
             }
             if (o_.map.tl_wb && good >= 1 && ne > 0 && e / ne <= 2.0 * o_.map.tl_out_px) {
                 MapPoint &P = map_.points()[mp];
-                for (int a = 0; a < 3; a++) P.X[a] = X[a];
+                if (o_.map.tl_align && have_md_) {  // back to the map frame
+                    const double c = std::cos(md_yaw_), sn = std::sin(md_yaw_), d0 = X[0] - md_t_[0], d1 = X[1] - md_t_[1];
+                    P.X[0] = (float)(c * d0 + sn * d1), P.X[1] = (float)(-sn * d0 + c * d1), P.X[2] = (float)(X[2] - md_t_[2]);
+                } else {
+                    for (int a = 0; a < 3; a++) P.X[a] = X[a];
+                }
                 n_tl_wb_++;
             }
             continue;

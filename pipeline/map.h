@@ -166,7 +166,9 @@ struct MapOptions {
     // window BA as fixed observations; tl_mv_min = fixed views (host included) a point needs, 0: off (host only)
     int tl_mv_min = 0, tl_mv_max = 4;
     int tl_mv_prior = 0;      // 1: fixed views only from observations not in the marginalization prior (instead of min_age_s)
-    int tl_gauge = 0;         // 1: the window keeps its 4-DoF gauge with map keyframes (core map_gauge4)      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
+    int tl_gauge = 0;
+    double tl_align_gain = 1.0;  // low-pass gain of the alignment update (1: the last PnP)
+    int tl_align = 0;         // 1: map keyframes and points enter the BA moved by the 4-DoF map -> window transform of the last accepted gate         // 1: the window keeps its 4-DoF gauge with map keyframes (core map_gauge4)      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
     // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when
@@ -237,7 +239,8 @@ public:
     // keep the PnP RANSAC inliers of (detection, map point) matches whose pose agrees with T (dp m, drot deg);
     // all dropped when the PnP is rejected. Returns the inliers kept.
     int pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,
-                   double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m) const;
+                   double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m,
+                   Pose *T_out = nullptr) const;
     void set_rel(const Pose &rel) { if (!kf_.empty()) kf_.back().rel = rel, kf_.back().has_rel = true; }
     // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
     // to out, skipping tracks in skip and map points already in out
