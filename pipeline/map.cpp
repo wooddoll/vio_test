@@ -1695,5 +1695,124 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
             }
 }
 
+void Map::associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
+                         const std::unordered_map<int, Landmark> &L, std::vector<unsigned char> &mem,
+                         std::vector<std::pair<int, int>> *out, AssocStats *st) const
+{
+    const auto tic = std::chrono::steady_clock::now();
+    *st = AssocStats();
+    const int K = (int)kf_.size(), last_old = K - 1 - o.lf_gap;
+    if (last_old < 0 || feat.empty()) return;
+    std::unordered_map<int, char> cur_ids;
+    for (const auto &f : feat) cur_ids[f.id] = 1;
+    std::vector<int> cand;  // old map points with a descriptor
+    for (size_t i = 0; i < pt_.size(); i++) {
+        const MapPoint &p = pt_[i];
+        if (p.has_desc && p.host <= last_old && !L.count(p.track) && !cur_ids.count(p.track)) cand.push_back((int)i);
+    }
+    st->candidates = (int)cand.size();
+    if (cand.empty()) return;
+    // 1. votes: nearest old map point of every descriptor
+    std::vector<int> votes(K, 0);
+    for (const auto &f : feat) {
+        if (!f.has_desc) continue;
+        int b1 = 1 << 20, bp = -1;
+        for (int i : cand) {
+            const int d = vio_hamming256(pt_[i].desc.data(), f.desc.data());
+            if (d < b1) b1 = d, bp = i;
+        }
+        if (bp >= 0 && b1 <= o.lf_vote_ham) votes[pt_[bp].host]++;
+    }
+    int kb = -1, vb = 0;  // best keyframe by votes summed over its neighbourhood
+    for (int k = 0; k <= last_old; k++) {
+        int v = 0;
+        for (int j = std::max(0, k - o.lf_nbr); j <= std::min(last_old, k + o.lf_nbr); j++) v += votes[j];
+        if (v > vb) vb = v, kb = k;
+    }
+    st->votes = vb, st->vote_kf = kb;
+    if (kb < 0 || vb < o.lf_min_votes) {
+        st->reject = 1;
+        st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
+        return;
+    }
+    // 2. matching against the points of the neighbourhood, ratio test
+    struct M {
+        int p, f, d;
+    };
+    std::vector<M> best_of_feat(feat.size(), M{-1, -1, 1 << 20});
+    for (int i : cand) {
+        const MapPoint &p = pt_[i];
+        if (p.host < kb - o.lf_nbr || p.host > kb + o.lf_nbr) continue;
+        int b1 = 1 << 20, b2 = 1 << 20, bf = -1;
+        for (size_t j = 0; j < feat.size(); j++) {
+            if (!feat[j].has_desc) continue;
+            const int d = vio_hamming256(p.desc.data(), feat[j].desc.data());
+            if (d < b1) b2 = b1, b1 = d, bf = (int)j;
+            else if (d < b2) b2 = d;
+        }
+        if (bf < 0 || b1 > o.max_hamming || (b2 < (1 << 20) && b1 > o.ratio * b2)) continue;
+        if (b1 < best_of_feat[bf].d) best_of_feat[bf] = M{i, bf, b1};
+    }
+    std::vector<M> m;
+    for (const auto &b : best_of_feat)
+        if (b.p >= 0) m.push_back(b);
+    st->matches = (int)m.size();
+    auto done = [&]() { st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count(); };
+    if ((int)m.size() < std::max(o.min_matches, o.lf_min_inl)) {
+        st->reject = 1;
+        done();
+        return;
+    }
+    // 3. gravity-fixed PnP RANSAC
+    const int n = (int)m.size();
+    const Pose &T = cur.T_wc;
+    std::vector<float> fx(n), fy(n), fz(n), X(n), Y(n), Z(n), u(n), v(n);
+    for (int i = 0; i < n; i++) {
+        const KfFeat &f = feat[m[i].f];
+        const float nn = std::sqrt(f.x * f.x + f.y * f.y + 1.0f);
+        fx[i] = f.x / nn, fy[i] = f.y / nn, fz[i] = 1.0f / nn;
+        const MapPoint &p = pt_[m[i].p];
+        X[i] = p.X[0], Y[i] = p.X[1], Z[i] = p.X[2];
+        u[i] = f.u, v[i] = f.v;
+    }
+    const float up_c[3] = {(float)T.R[6], (float)T.R[7], (float)T.R[8]};
+    PnpOptions po;
+    vio_pnp_default_options(&po, cam.fx);
+    po.min_inliers = std::max(o.pnp_min_inliers, o.lf_min_inl);
+    po.thr = o.lf_thr_px / cam.fx;
+    po.seed = (unsigned)(cur.index * 2654435761u + 7u);
+    PnpReport rep;
+    float Rw[9], pw[3];
+    std::vector<unsigned char> inl(n, 0);
+    VioArena arena;
+    vio_arena_init(&arena, mem.data(), mem.size());
+    vio_pnp_ransac_up(n, fx.data(), fy.data(), fz.data(), X.data(), Y.data(), Z.data(), up_c, &cam, u.data(), v.data(), Rw, pw,
+                      inl.data(), &arena, &po, &rep);
+    st->pnp_status = rep.status, st->pnp_accepted = rep.accepted, st->inliers = rep.inliers;
+    st->pnp_reason = rep.reject_reason, st->ransac_inliers = rep.ransac_inliers, st->pnp_rms = rep.rms_px;
+    st->sigma_pos = rep.sigma_pos, st->sigma_rot = rep.sigma_rot_deg;
+    if (rep.status != 0 || !rep.accepted || rep.inliers < o.lf_min_inl || rep.inliers < o.min_inlier_ratio * n) {
+        st->reject = 2;
+        done();
+        return;
+    }
+    double Rd[9], Rr[9], w[3];
+    for (int i = 0; i < 9; i++) Rd[i] = Rw[i];
+    g3::mtm(T.R, Rd, Rr);
+    g3::log_so3(Rr, w);
+    const double dp[3] = {pw[0] - T.p[0], pw[1] - T.p[1], pw[2] - T.p[2]};
+    st->dp = g3::norm(dp), st->drot_deg = g3::norm(w) * 180.0 / M_PI;
+    for (int i = 0; i < 9; i++) st->R_wc[i] = Rd[i];
+    for (int i = 0; i < 3; i++) st->p_wc[i] = pw[i];
+    if (st->dp > o.lf_max_dp || st->drot_deg > o.lf_max_drot_deg) {
+        st->reject = 3;
+        done();
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        if (inl[i]) out->push_back({feat[m[i].f].id, m[i].p});
+    done();
+}
+
 }  // namespace pipe
 }  // namespace vio

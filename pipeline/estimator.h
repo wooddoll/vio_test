@@ -203,6 +203,8 @@ private:
     Map map_;
     PoseGraph pg_;  // mode 1 pose graph over the map keyframes (o_.map.pg)
     long n_pg_opt_ = 0, n_pg_loop_ = 0, n_pg_skip_ = 0;
+    long n_lf_call_ = 0, n_lf_try_ = 0, n_lf_ok_ = 0, lf_rej_[4] = {0, 0, 0, 0};
+    double sum_lf_ms_ = 0, max_lf_ms_ = 0;
     double sum_pg_ms_ = 0, max_pg_ms_ = 0;
     void pg_add_node();
     void pg_loop(const AssocStats &st, const std::vector<std::pair<int, int>> &links);

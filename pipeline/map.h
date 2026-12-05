@@ -89,6 +89,14 @@ struct MapOptions {
     double max_drot_deg = 5.0;
     int max_map_points = 60;     // per window problem
     double min_age_s = 1.0;      // map keyframes younger than this (s since they left) are skipped
+    // pose-free loop search (Map::associate_free, after a failed projection association): every descriptor votes
+    // for the host of its nearest old map point (Hamming <= lf_vote_ham); the best-voted keyframe and its +-lf_nbr
+    // neighbours are matched with the ratio test and verified by gravity-fixed PnP RANSAC (at least lf_min_inl
+    // inliers), with the drift bound lf_max_dp / lf_max_drot_deg. Only map keyframes at least lf_gap older than the
+    // newest one. lf 0: off; lf_every: run on every n-th keyframe
+    int lf = 0, lf_every = 1, lf_vote_ham = 40, lf_min_votes = 8, lf_nbr = 5, lf_gap = 30, lf_min_inl = 20;
+    double lf_max_dp = 3.0, lf_max_drot_deg = 20.0;
+    float lf_thr_px = 2.0f;  // PnP inlier threshold of the pose-free search
     // mode 0: verified matches enter the window BA (v1/v2, not adopted). mode 1 (user decision
     // 2026-12-05, option b): the window never sees the map; a verified PnP pose only sets an
     // output correction (4-DoF world transform raw VIO -> map), applied rate-limited to the output
@@ -234,6 +242,8 @@ struct AssocStats {
     float pnp_rms = 0, sigma_pos = 0, sigma_rot = 0;
     double dp = 0, drot_deg = 0;
     double R_wc[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, p_wc[3] = {0, 0, 0};  // accepted PnP camera pose (map world)
+    int votes = 0, vote_kf = -1;  // pose-free search: best keyframe and its votes
+    double ms = 0;
 };
 
 class Map {
@@ -260,6 +270,10 @@ public:
                    const std::unordered_map<int, Landmark> &L, const std::unordered_map<int, int> &assoc,
                    std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *out, AssocStats *st,
                    std::vector<std::string> *cand_log = nullptr) const;
+    // pose-free loop search (see MapOptions lf): same outputs as associate; st->votes / st->vote_kf added
+    void associate_free(const Keyframe &cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
+                        const std::unordered_map<int, Landmark> &L, std::vector<unsigned char> &mem,
+                        std::vector<std::pair<int, int>> *out, AssocStats *st) const;
     const std::vector<MapKf> &keyframes() const { return kf_; }
     // mode 3: local map tracking (see MapOptions); out: (detection index, map point)
     int track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det, const std::vector<char> &det_ok,

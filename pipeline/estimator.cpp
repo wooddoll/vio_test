@@ -64,8 +64,12 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_MAP_V2")) o_.map.v2 = std::atoi(e) != 0;
     if (o_.map.v2) o_.map.oriented = true;
     if (const char *e = std::getenv("E8_MAP_MODE")) o_.map.mode = std::atoi(e);
-    if (const char *e = std::getenv("E8_PG"))  // on, loop sigma m, loop sigma deg, sequential sigma per m, huber
-        std::sscanf(e, "%d,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber);
+    if (const char *e = std::getenv("E8_PG"))  // on, loop sigma m, loop sigma deg, sequential sigma per m, huber, sequential yaw sigma deg per m
+        std::sscanf(e, "%d,%lf,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber,
+                    &o_.map.pg_sth_per_m_deg);
+    if (const char *e = std::getenv("E8_LF"))  // pose-free loop search: on, every, vote hamming, min votes, min inliers, max dp, max drot
+        std::sscanf(e, "%d,%d,%d,%d,%d,%lf,%lf,%f", &o_.map.lf, &o_.map.lf_every, &o_.map.lf_vote_ham, &o_.map.lf_min_votes, &o_.map.lf_min_inl,
+                    &o_.map.lf_max_dp, &o_.map.lf_max_drot_deg, &o_.map.lf_thr_px);
     if (const char *e = std::getenv("E8_MAP_MINAGE")) o_.map.min_age_s = std::atof(e);
     if (const char *e = std::getenv("E8_PROX"))  // experiments: radius px, separation px, max Hamming
         o_.map.prox = std::sscanf(e, "%f,%f,%d,%lf", &o_.map.prox_px, &o_.map.prox_sep_px, &o_.map.prox_max_hamming, &o_.map.prox_follow_s) >= 1;
@@ -738,6 +742,24 @@ void Estimator::map_step(EstFrameOut *out)
         cur.T_wc = compose(C, cur.T_wc);
     }
     map_.associate(cur, *FV, cam_, o_.map, km_.landmarks(), assoc_, mem_, &links, &st, log_cand ? &ev_ : nullptr);
+    if (links.empty() && o_.map.mode == 1 && o_.map.lf && (n_lf_call_++ % o_.map.lf_every) == 0) {  // pose-free loop search
+        AssocStats s2;
+        std::vector<std::pair<int, int>> l2;
+        map_.associate_free(cur, *FV, cam_, o_.map, km_.landmarks(), mem_, &l2, &s2);
+        n_lf_try_++, sum_lf_ms_ += s2.ms, max_lf_ms_ = std::max(max_lf_ms_, s2.ms);
+        lf_rej_[std::min(3, std::max(0, s2.reject))]++;
+        static const bool lfdbg = std::getenv("E8_LF_DBG") != nullptr;
+        if (lfdbg)
+            std::fprintf(stderr, "lfdbg %.3f cand %d votes %d kf %d kft %.3f matches %d inl %d rej %d\n", W.back().t, s2.candidates, s2.votes, s2.vote_kf,
+                         s2.vote_kf >= 0 ? map_.keyframes()[s2.vote_kf].t : 0.0, s2.matches, s2.inliers, s2.reject);
+        if (s2.reject >= 2 || !l2.empty()) {
+            char b[240];
+            std::snprintf(b, sizeof b, "estimator: map free at %.6f: votes %d kf %d (t %.6f) matches %d inliers %d dp %.3f drot %.2f reject %d (%.2f ms)\n", W.back().t,
+                          s2.votes, s2.vote_kf, s2.vote_kf >= 0 ? map_.keyframes()[s2.vote_kf].t : 0.0, s2.matches, s2.inliers, s2.dp, s2.drot_deg, s2.reject, s2.ms);
+            ev_.push_back(b);
+        }
+        if (!l2.empty()) links = l2, st = s2, n_lf_ok_++;
+    }
     if (st.candidates == 0) return;
     n_assoc_try_++;
     rej_[st.reject]++;
@@ -1079,6 +1101,11 @@ std::string Estimator::map_summary() const
                   "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld, proximity links %ld follow %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
                   n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_, n_prox_, n_follow_);
+    if (o_.map.lf) {
+        size_t l = std::strlen(b);
+        std::snprintf(b + l, sizeof b - l, ", pose-free search: %ld tries, %ld accepted (rejected: votes/matches %ld, pnp %ld, drift %ld), mean %.2f ms max %.2f ms",
+                      n_lf_try_, n_lf_ok_, lf_rej_[1], lf_rej_[2], lf_rej_[3], n_lf_try_ ? sum_lf_ms_ / n_lf_try_ : 0.0, max_lf_ms_);
+    }
     if (o_.map.pg) {
         size_t l = std::strlen(b);
         std::snprintf(b + l, sizeof b - l, ", pose graph: %d nodes, %ld loop edges, %ld solves (mean %.2f ms, max %.2f ms), %ld node skips", pg_.size(), n_pg_loop_,
