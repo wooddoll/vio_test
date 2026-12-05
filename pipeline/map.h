@@ -98,6 +98,13 @@ struct MapOptions {
     // adds at most step_m / step_deg per m to the relative error over any distance (a per-frame
     // limit put a 6.5 cm step into 1 m segments of slow starts, reports/E8.md M6 (b))
     double step_m = 0.005, step_deg = 0.01;                        // per m travelled (rate sweep: knee of the RPE cost, reports/E8.md)
+    // 4-DoF pose graph (mode 1, pipeline/posegraph.h): map keyframes are nodes, VIO relative motion to the previous
+    // pg_nseq keyframes (sigma pg_sp_per_m * distance, at least pg_sp_min; yaw likewise) and agreeing accepted PnP
+    // poses as loop edges (pg_loop_sp, pg_loop_sth_deg, Huber pg_huber sigma); the output correction follows the
+    // newest node. Loop edges only to nodes at least pg_min_gap keyframes older. pg 0: off
+    int pg = 0, pg_nseq = 2, pg_min_gap = 20;
+    double pg_sp_per_m = 0.02, pg_sp_min = 0.005, pg_sth_per_m_deg = 0.5, pg_sth_min_deg = 0.05;
+    double pg_loop_sp = 0.05, pg_loop_sth_deg = 1.0, pg_huber = 3.0;
     // mode 2 (user decision 2026-12-05): keyframe-level covis BA in the map layer. Continuous
     // observations come from the KLT tracks, revisit links from the descriptor matching (projection,
     // PnP, two agreeing accepts). When a keyframe with links to old map points enters the map, the

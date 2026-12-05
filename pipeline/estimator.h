@@ -19,6 +19,7 @@
 #include "imu_hist.h"
 #include "keyframes.h"
 #include "map.h"
+#include "posegraph.h"
 #include "vi_init.h"
 #include "vio/ba.h"
 
@@ -200,6 +201,11 @@ private:
     int n_marg_retry_ = 0;
     // map (M6)
     Map map_;
+    PoseGraph pg_;  // mode 1 pose graph over the map keyframes (o_.map.pg)
+    long n_pg_opt_ = 0, n_pg_loop_ = 0, n_pg_skip_ = 0;
+    double sum_pg_ms_ = 0, max_pg_ms_ = 0;
+    void pg_add_node();
+    void pg_loop(const AssocStats &st, const std::vector<std::pair<int, int>> &links);
     std::unordered_map<long, std::vector<KfFeat>> feat_;  // window keyframe index -> features with descriptors
     std::unordered_map<int, int> assoc_;                  // track id -> map point
     struct MapObs {

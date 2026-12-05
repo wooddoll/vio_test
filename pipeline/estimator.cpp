@@ -64,6 +64,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_MAP_V2")) o_.map.v2 = std::atoi(e) != 0;
     if (o_.map.v2) o_.map.oriented = true;
     if (const char *e = std::getenv("E8_MAP_MODE")) o_.map.mode = std::atoi(e);
+    if (const char *e = std::getenv("E8_PG"))  // on, loop sigma m, loop sigma deg, sequential sigma per m, huber
+        std::sscanf(e, "%d,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber);
     if (const char *e = std::getenv("E8_MAP_MINAGE")) o_.map.min_age_s = std::atof(e);
     if (const char *e = std::getenv("E8_PROX"))  // experiments: radius px, separation px, max Hamming
         o_.map.prox = std::sscanf(e, "%f,%f,%d,%lf", &o_.map.prox_px, &o_.map.prox_sep_px, &o_.map.prox_max_hamming, &o_.map.prox_follow_s) >= 1;
@@ -133,6 +135,7 @@ void Estimator::reset(const char *why, double t)
     ks_.clear();
     imu_.clear();
     map_.clear();  // a new world frame (relocalization into the old map: M6 later)
+    pg_.clear();
     assoc_.clear();
     feat_.clear();
     orbfeat_.clear();
@@ -772,7 +775,8 @@ void Estimator::map_step(EstFrameOut *out)
     n_assoc_ok_++;
     const size_t n_pnp_links = links.size();
     if (o_.map.mode >= 1) {
-        const bool agree = corr_update(W.back().t, st, o_.map.mode == 1);
+        const bool agree = corr_update(W.back().t, st, o_.map.mode == 1 && !o_.map.pg);
+        if (o_.map.mode == 1 && o_.map.pg && agree) pg_loop(st, links);
         if (o_.map.mode == 2 && !agree) return;  // links only after two agreeing accepted PnP poses
         if (o_.map.mode == 2 && o_.map.prox) {  // (D) stage 2: proximity association under the PnP pose
             Pose Tp;
@@ -812,6 +816,64 @@ void Estimator::map_step(EstFrameOut *out)
     char b[200];
     std::snprintf(b, sizeof b, "estimator: map assoc at %.6f: candidates %d matches %d inliers %d dp %.3f m drot %.2f deg, %zu links\n",
                   W.back().t, st.candidates, st.matches, st.inliers, st.dp, st.drot_deg, links.size());
+    ev_.push_back(b);
+}
+
+namespace {
+double yaw_of(const double *R) { return std::atan2(R[3], R[0]); }
+}  // namespace
+
+void Estimator::pg_add_node()
+{
+    if (pg_.size() + 1 != (int)map_.keyframes().size()) {  // keep nodes and map keyframes 1:1
+        n_pg_skip_++;
+        return;
+    }
+    const Pose B = compose(map_.keyframes().back().T_raw, Tcb_);
+    const double d2r = M_PI / 180.0;
+    pg_.add_node(yaw_of(B.R), B.p, o_.map.pg_nseq, o_.map.pg_sp_per_m, o_.map.pg_sp_min, o_.map.pg_sth_per_m_deg * d2r, o_.map.pg_sth_min_deg * d2r);
+}
+
+void Estimator::pg_loop(const AssocStats &st, const std::vector<std::pair<int, int>> &links)
+{
+    const int L = pg_.size() - 1;
+    if (L < 1) return;
+    // the old node: the map keyframe hosting most of the linked points
+    std::unordered_map<int, int> cnt;
+    for (const auto &l : links) cnt[map_.points()[l.second].host]++;
+    int m = -1, best = 0;
+    for (const auto &c : cnt)
+        if (c.second > best || (c.second == best && c.first < m)) m = c.first, best = c.second;
+    if (m < 0 || m > L || L - m < o_.map.pg_min_gap) return;
+    // newest node in the map frame: PnP pose of the newest window keyframe, carried back with the raw relative motion
+    Pose P;
+    std::memcpy(P.R, st.R_wc, sizeof P.R);
+    std::memcpy(P.p, st.p_wc, sizeof P.p);
+    const Pose Bp = compose(P, Tcb_), Bn = compose(km_.window().back().T_wc, Tcb_), BL = compose(map_.keyframes()[L].T_raw, Tcb_);
+    const Pose BLm = compose(compose(Bp, inverse(Bn)), BL);
+    const double thm = pg_.th_raw(m), *pm = pg_.p_raw(m), c = std::cos(thm), s = std::sin(thm);
+    const double d[3] = {BLm.p[0] - pm[0], BLm.p[1] - pm[1], BLm.p[2] - pm[2]};
+    const double dp[3] = {c * d[0] + s * d[1], -s * d[0] + c * d[1], d[2]};
+    pg_.add_loop(m, L, dp, std::remainder(yaw_of(BLm.R) - thm, 2 * M_PI), o_.map.pg_loop_sp, o_.map.pg_loop_sth_deg * M_PI / 180.0);
+    n_pg_loop_++;
+    PgStats ps;
+    if (!pg_.optimize(10, o_.map.pg_huber, &ps)) return;
+    n_pg_opt_++, sum_pg_ms_ += ps.ms, max_pg_ms_ = std::max(max_pg_ms_, ps.ms);
+    // output correction = the newest node's (raw body -> corrected body)
+    Corr cr;
+    cr.yaw = std::remainder(pg_.th(L) - pg_.th_raw(L), 2 * M_PI);
+    const double cy = std::cos(cr.yaw), sy = std::sin(cr.yaw), *pr = pg_.p_raw(L), *pc = pg_.p(L);
+    cr.t[0] = pc[0] - (cy * pr[0] - sy * pr[1]);
+    cr.t[1] = pc[1] - (sy * pr[0] + cy * pr[1]);
+    cr.t[2] = pc[2] - pr[2];
+    corr_target_ = cr;
+    if (!have_corr_) corr_ = Corr();
+    have_corr_ = true;
+    n_corr_set_++;
+    char b[260];
+    std::snprintf(b, sizeof b, "estimator: pose graph at %.6f: loop %d-%d (%d links), nodes %d loops %d down %d, cost %.4g -> %.4g, gn %d cg %d, %.2f ms, corr yaw %.3f deg t %.3f %.3f %.3f\n",
+                  km_.window().back().t, m, L, best, ps.nodes, ps.loops, ps.down, ps.cost0, ps.cost1, ps.gn_iters, ps.cg_iters, ps.ms, cr.yaw * 180.0 / M_PI,
+                  cr.t[0], cr.t[1], cr.t[2]);
     ev_.push_back(b);
 }
 
@@ -981,6 +1043,19 @@ std::string Estimator::map_summary() const
                 q[3] = (R[3] - R[1]) / s, q[0] = (R[2] + R[6]) / s, q[1] = (R[5] + R[7]) / s, q[2] = 0.25 * s;
             }
         };
+        if (o_.map.pg && pg_.size() == (int)map_.keyframes().size()) {  // pose graph nodes (final, non-causal)
+            FILE *f = std::fopen((std::string(dir) + "/pg_traj.txt").c_str(), "w");
+            for (int k = 0; f && k < pg_.size(); k++) {
+                const MapKf &mk = map_.keyframes()[k];
+                const Pose B = compose(mk.T_raw, Tcb_);
+                double Rz[9], R[9], q[4];
+                g3::rot_z(pg_.th(k) - pg_.th_raw(k), Rz);
+                g3::mm(Rz, B.R, R);
+                quat(R, q);
+                std::fprintf(f, "%.9f %.6f %.6f %.6f %.9f %.9f %.9f %.9f\n", mk.t, pg_.p(k)[0], pg_.p(k)[1], pg_.p(k)[2], q[0], q[1], q[2], q[3]);
+            }
+            if (f) std::fclose(f);
+        }
         for (int w = 0; w < 2; w++) {
             FILE *f = std::fopen((std::string(dir) + (w ? "/raw_traj.txt" : "/map_traj.txt")).c_str(), "w");
             if (!f) continue;
@@ -993,7 +1068,7 @@ std::string Estimator::map_summary() const
             std::fclose(f);
         }
     }
-    char b[1000];
+    char b[1600];
     int n_mat = 0, n_sig = 0;
     for (const auto &p : map_.points()) {
         n_sig += p.sigma >= 0;
@@ -1004,6 +1079,11 @@ std::string Estimator::map_summary() const
                   "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld, proximity links %ld follow %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
                   n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_, n_prox_, n_follow_);
+    if (o_.map.pg) {
+        size_t l = std::strlen(b);
+        std::snprintf(b + l, sizeof b - l, ", pose graph: %d nodes, %ld loop edges, %ld solves (mean %.2f ms, max %.2f ms), %ld node skips", pg_.size(), n_pg_loop_,
+                      n_pg_opt_, n_pg_opt_ ? sum_pg_ms_ / n_pg_opt_ : 0.0, max_pg_ms_, n_pg_skip_);
+    }
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
         l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
@@ -1381,6 +1461,7 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
             std::fprintf(stderr, "mapins dpose %.4f | point-landmark n %zu p50 %.4f p90 %.4f big %d\n", g3::norm(dp), dx.size(), dx.empty() ? 0.0 : dx[dx.size() / 2],
                          dx.empty() ? 0.0 : dx[dx.size() * 9 / 10], nbig);
         }
+        if (o_.map.pg) pg_add_node();
         if ((o_.map.cba_cont || (lba && o_.map.lba_rel_t > 0)) && km_.window().size() >= 2) map_.set_rel(compose(inverse(W0.T_wc), km_.window()[1].T_wc));
         if (it != feat_.end()) feat_.erase(it);
         if (o_.map.xpts) {
