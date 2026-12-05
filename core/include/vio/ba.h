@@ -152,6 +152,9 @@ typedef struct BaOptions {
                                   ba_estimate_ops ignores it (counts a fixed pose) */
     unsigned long max_ops;     /* op budget (mul+add, cost model of ba_estimate_ops); an LM
                                   iteration is not started if it could exceed it. 0 = off */
+    int map_gauge4;            /* with map keyframes (P->kf_fixed): 0 = the map holds the gauge (free_gauge
+                                  treated as 1); 1 = free_gauge 2 is kept, so the map points refine the
+                                  window's shape but do not move it along yaw / position (default 0) */
 } BaOptions;
 
 typedef enum BaStatus {

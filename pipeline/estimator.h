@@ -132,6 +132,10 @@ private:
     Pose corr_pose() const;                                             // map frame <- raw (current target)
     void covis_step(double t);                                          // mode 2: covis BA after a keyframe entered the map
     void corr_apply(EstFrameOut *out);
+    Pose kf_pose(int k) const;  // window keyframe k, or the map keyframe in slot k - N
+    std::vector<std::vector<std::pair<int, int>>> pt_kfs_;  // map point -> (map keyframe, index in its obs), built incrementally
+    size_t pt_kfs_n_ = 0;
+    long n_mv_pts_ = 0, n_mv_obs_ = 0;
     void absorb_jump(const Pose &Tpre, const Pose &Tpost);  // map mode 3 output smoothing                 // map mode 1: rate-limited correction of the output
     bool try_init(double t);
     bool try_static_init(double t, const FrameObs &fo);

@@ -843,6 +843,7 @@ extern "C" void ba_default_options(BaOptions *o)
     o->model_stop = 1;
     o->reuse_linearization = 0;
     o->vi_dense = 0;
+    o->map_gauge4 = 0;
 }
 
 extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const BaOptions *opt,
@@ -872,7 +873,9 @@ extern "C" int ba_solve(const BaProblem *P, BaState *s, VioArena *arena, const B
         for (int k = 0; k < c.nkf; k++) c.nmap += P->kf_fixed[k] ? 1 : 0;
     c.pstride = c.nmap ? VIO_MAX_BA_KF : VIO_MAX_KF;
     // map keyframes hold the gauge: no fixed window keyframe, no 4-DoF penalty
-    const int fg = c.nmap ? 1 : ((opt->free_gauge == 2 && !c.vi) ? 0 : opt->free_gauge);
+    // map keyframes hold the gauge unless map_gauge4 keeps the window's 4-DoF penalty
+    const int fg = c.nmap ? ((opt->map_gauge4 && c.vi && opt->free_gauge == 2) ? 2 : 1)
+                          : ((opt->free_gauge == 2 && !c.vi) ? 0 : opt->free_gauge);
     c.gauge4 = fg == 2 ? opt->fixed_kf : -1;
     layout(c, fg ? -1 : opt->fixed_kf);
 

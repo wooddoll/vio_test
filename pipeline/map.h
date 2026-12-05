@@ -37,7 +37,8 @@ struct KfFeat {
 
 struct MapKfObs {
     int pt;
-    float x, y;  // normalized
+    float x, y;          // normalized
+    bool prior = false;  // a KLT observation that was in the window BA: its information left in the marginalization prior
 };
 
 struct MapKf {
@@ -63,6 +64,7 @@ struct MapPoint {
     int n_obs = 0;          // map keyframes observing it
     float sigma = -1.0f;    // m, sqrt(trace(Hpp^-1)) of its last covis BA (poses held; 1 px observations); < 0: never refined
     float par_deg = 0.0f;   // largest ray angle between its observations seen in a covis BA
+    bool host_prior = false;  // the host bearing is a KLT observation already in the marginalization prior
 };
 
 struct MapOptions {
@@ -159,7 +161,12 @@ struct MapOptions {
     // output smoothing (mode 3): the move of the newest keyframe in a solve with map points is taken into
     // the output correction and walked back to the identity at tl_step_m / tl_step_deg per m travelled (0: off)
     double tl_step_m = 0.0, tl_step_deg = 0.0;
-    int tl_min_nobs = 0;      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
+    int tl_min_nobs = 0;
+    // multi-view map points (considerations 2-3): the point's observations in other map keyframes enter the
+    // window BA as fixed observations; tl_mv_min = fixed views (host included) a point needs, 0: off (host only)
+    int tl_mv_min = 0, tl_mv_max = 4;
+    int tl_mv_prior = 0;      // 1: fixed views only from observations not in the marginalization prior (instead of min_age_s)
+    int tl_gauge = 0;         // 1: the window keeps its 4-DoF gauge with map keyframes (core map_gauge4)      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
     // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when

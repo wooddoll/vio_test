@@ -42,6 +42,7 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
                 MapPoint &p = pt_[ip];
                 p.desc = jt->second->desc, p.has_desc = true;
                 p.host = host, p.hx = o.x, p.hy = o.y;
+                p.host_prior = true;
             }
         } else {
             auto it = L.find(o.id);
@@ -51,6 +52,7 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
             p.track = o.id;
             p.host = host;
             p.hx = o.x, p.hy = o.y;
+            p.host_prior = true;
             double Xr[3] = {it->second.X[0], it->second.X[1], it->second.X[2]}, Xm[3];
             if (C) {
                 g3::mv(C->R, Xr, Xm);
@@ -66,7 +68,7 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
             by_track_[o.id] = ip;
             pt_.push_back(p);
         }
-        mk.obs.push_back({ip, o.x, o.y});
+        mk.obs.push_back({ip, o.x, o.y, true});
         pt_[ip].n_obs++;
     }
     kf_.push_back(mk);  // one map keyframe per window keyframe (indices stay simple)

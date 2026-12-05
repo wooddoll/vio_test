@@ -79,6 +79,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         std::sscanf(e, "%f,%f,%d,%d,%f,%d,%d", &o_.map.tl_px, &o_.map.tl_out_px, &o_.map.tl_min, &o_.map.tl_max_pts, &o_.map.tl_pnp_px,
                     &o_.map.tl_wb, &o_.map.tl_gate);
     if (o_.map.mode == 3) o_.map.max_map_points = o_.map.tl_max_pts;
+    if (const char *e = std::getenv("E8_TL_GAUGE")) o_.map.tl_gauge = std::atoi(e);
+    if (const char *e = std::getenv("E8_TL_MV")) std::sscanf(e, "%d,%d,%d", &o_.map.tl_mv_min, &o_.map.tl_mv_max, &o_.map.tl_mv_prior);
     if (const char *e = std::getenv("E8_TL_NOBS")) o_.map.tl_min_nobs = std::atoi(e);
     if (const char *e = std::getenv("E8_TL_SMOOTH")) std::sscanf(e, "%lf,%lf", &o_.map.tl_step_m, &o_.map.tl_step_deg);
     if (const char *e = std::getenv("E8_FEATW"))  // experiments: dense KLT max features, min distance px, seconds after init
@@ -296,7 +298,92 @@ void Estimator::build_problem(bool with_map)
     // map points: hosted in their (fixed) map keyframes, the most observed hosts first
     nmap_ = 0;
     map_host_.clear();
-    if (use_map && !mviews.empty()) {
+    if (use_map && !mviews.empty() && o_.map.mode == 3 && o_.map.tl_mv_min > 0) {
+        // multi-view: index the observations of every map point in the map keyframes (incremental, keyframes are appended)
+        const auto &MK = map_.keyframes();
+        if (pt_kfs_.size() < map_.points().size()) pt_kfs_.resize(map_.points().size());
+        for (; pt_kfs_n_ < MK.size(); pt_kfs_n_++)
+            for (size_t i = 0; i < MK[pt_kfs_n_].obs.size(); i++) {
+                const int pt = MK[pt_kfs_n_].obs[i].pt;
+                if (pt >= (int)pt_kfs_.size()) pt_kfs_.resize(pt + 1);
+                pt_kfs_[pt].push_back({(int)pt_kfs_n_, (int)i});
+            }
+        auto views_of = [&](int pt, std::vector<std::pair<int, int>> &out) {  // (map kf, obs index), host first when observed
+            out.clear();
+            if (pt >= (int)pt_kfs_.size()) return;
+            for (const auto &e : pt_kfs_[pt]) {
+                const auto &ob = MK[e.first].obs;
+                if (e.second < (int)ob.size() && ob[e.second].pt == pt && !(o_.map.tl_mv_prior && ob[e.second].prior)) out.push_back(e);
+            }
+        };
+        // slots: the map keyframes seeing the most window-observed map points (weighted by window observations)
+        std::unordered_map<int, int> score;
+        std::vector<std::pair<int, int>> vv;
+        for (const auto &e : mviews) {
+            views_of(e.first, vv);
+            if ((int)vv.size() + 1 < o_.map.tl_mv_min) continue;
+            const MapPoint &pq = map_.points()[e.first];
+            const int h = pq.host;
+            const bool h_ok = o_.map.tl_mv_prior ? !pq.host_prior : W.back().t - MK[h].t >= o_.map.min_age_s;
+            if ((int)vv.size() + (h_ok ? 1 : 0) < o_.map.tl_mv_min) continue;
+            if (h_ok) score[h] += (int)e.second.size();
+            for (const auto &v : vv)  // without the prior rule: map keyframes younger than min_age_s are skipped
+                if (v.first != h && (o_.map.tl_mv_prior || W.back().t - MK[v.first].t >= o_.map.min_age_s)) score[v.first] += (int)e.second.size();
+        }
+        std::vector<std::pair<int, int>> ks(score.begin(), score.end());
+        std::sort(ks.begin(), ks.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        std::unordered_map<int, int> slot;
+        for (const auto &k : ks) {
+            if ((int)map_host_.size() >= VIO_MAX_MAP_KF) break;
+            slot[k.first] = N + (int)map_host_.size();
+            map_host_.push_back(k.first);
+        }
+        std::vector<std::pair<int, int>> mp;
+        for (const auto &e : mviews) mp.push_back({e.first, (int)e.second.size()});
+        std::sort(mp.begin(), mp.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        for (const auto &e : mp) {
+            if ((int)host_.size() >= VIO_MAX_LANDMARKS) break;
+            const MapPoint &q = map_.points()[e.first];
+            // fixed views in slots: (slot, x, y); the original host first when slotted
+            std::vector<std::array<float, 3>> fv;
+            if (slot.count(q.host) && !(o_.map.tl_mv_prior && q.host_prior)) fv.push_back({(float)slot[q.host], q.hx, q.hy});
+            views_of(e.first, vv);
+            for (const auto &v : vv) {
+                if (v.first == q.host || !slot.count(v.first)) continue;
+                bool dup = false;  // one observation per keyframe
+                for (const auto &f : fv) dup |= (int)f[0] == slot[v.first];
+                if (!dup) fv.push_back({(float)slot[v.first], MK[v.first].obs[v.second].x, MK[v.first].obs[v.second].y});
+            }
+            if ((int)fv.size() < o_.map.tl_mv_min) continue;
+            if ((int)fv.size() > o_.map.tl_mv_max) fv.resize(o_.map.tl_mv_max);
+            const int hs = (int)fv[0][0];
+            const Pose &Th = MK[map_host_[hs - N]].T_wc;
+            double d[3] = {q.X[0] - Th.p[0], q.X[1] - Th.p[1], q.X[2] - Th.p[2]}, cpt[3];
+            g3::mtv(Th.R, d, cpt);
+            if (!(cpt[2] > 0.05)) continue;
+            host_.push_back((uint8_t)hs);
+            px_.push_back(fv[0][1]), py_.push_back(fv[0][2]);
+            rho_.push_back((float)(1.0 / cpt[2]));
+            pid_.push_back(-(e.first + 1));
+            const int nfix = (int)fv.size() - 1;
+            if (std::getenv("E8_TL_DBG")) {  // map self-consistency: the stored point in its fixed views
+                for (const auto &f : fv) {
+                    const Pose &Tk = MK[map_host_[(int)f[0] - N]].T_wc;
+                    float x, y;
+                    const double e = project_norm(Tk, q.X, &x, &y) ? o_.kf.focal * std::hypot(x - f[1], y - f[2]) : 1e3;
+                    std::fprintf(stderr, "mvres %.2f %.1f %d\n", e, W.back().t - MK[map_host_[(int)f[0] - N]].t, (int)(&f - &fv[0]));
+                }
+            }
+            for (int i = 1; i <= nfix; i++) okf_.push_back((uint8_t)fv[i][0]), ou_.push_back(fv[i][1]), ov_.push_back(fv[i][2]);
+            const auto &vs = mviews[e.first];
+            const int room = VIO_MAX_OBS_PER_POINT - nfix;
+            for (size_t m = (int)vs.size() > room ? vs.size() - room : 0; m < vs.size(); m++)
+                okf_.push_back((uint8_t)vs[m].k), ou_.push_back(vs[m].x), ov_.push_back(vs[m].y);
+            begin_.push_back((int32_t)okf_.size());
+            n_mv_pts_++, n_mv_obs_ += nfix;
+        }
+        nmap_ = (int)map_host_.size();
+    } else if (use_map && !mviews.empty()) {
         std::unordered_map<int, int> per_host;
         for (const auto &e : mviews) per_host[map_.points()[e.first].host] += (int)e.second.size();
         std::vector<std::pair<int, int>> hosts(per_host.begin(), per_host.end());
@@ -389,6 +476,12 @@ bool Estimator::debug_at(double t) const
         if (std::sscanf(e, "%lf,%lf", &a, &b) == 2 && t >= a && t <= b) return true;
     }
     return false;
+}
+
+Pose Estimator::kf_pose(int k) const
+{
+    const int N = (int)km_.window().size();
+    return k < N ? km_.window()[k].T_wc : map_.keyframes()[map_host_[k - N]].T_wc;
 }
 
 Pose Estimator::host_pose(int q) const
@@ -827,6 +920,7 @@ std::string Estimator::map_summary() const
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
         l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
+        if (o_.map.tl_mv_min > 0) l += std::snprintf(b + l, sizeof b - l, ", multi-view: %ld point solves with %ld fixed map observations", n_mv_pts_, n_mv_obs_);
         if (o_.map.tl_step_m > 0) l += std::snprintf(b + l, sizeof b - l, ", %ld output jumps absorbed", n_absorb_);
     }
     if (o_.map.xpts) {
@@ -862,6 +956,7 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
     opt.huber_delta = (float)(o_.huber_px / o_.kf.focal);
     opt.fixed_kf = 0;
     opt.free_gauge = have_prior_ ? o_.free_gauge : 0;
+    opt.map_gauge4 = o_.map.tl_gauge;
     if (debug_at(km_.window().back().t)) {  // residuals before the solve, per keyframe
         const auto &W0 = km_.window();
         const auto &L0 = km_.landmarks();
@@ -900,6 +995,14 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
     vio_arena_init(&arena, mem_.data(), mem_.size());
     BaReport rep;
     const int st = ba_solve(&P, &bs_, &arena, &opt, &rep);
+    if (st == -1 && std::getenv("E8_TL_DBG")) {
+        std::fprintf(stderr, "badsolve num_kf %d nmap %d points %d obs %d imu %d prior %d\n", P.num_kf, nmap_, P.num_points, P.num_obs, P.num_imu, P.prior ? P.prior->num_kf : -1);
+        for (int p = 0; p < P.num_points; p++)
+            for (int k = P.point_obs_begin[p]; k < P.point_obs_begin[p + 1]; k++)
+                if (P.obs_kf[k] >= P.num_kf || P.obs_kf[k] == P.point_host[p]) std::fprintf(stderr, "  bad obs p %d host %d kf %d pid %d\n", p, P.point_host[p], P.obs_kf[k], pid_[p]);
+        for (int p = 0; p < P.num_points; p++)
+            if (P.point_obs_begin[p + 1] - P.point_obs_begin[p] > VIO_MAX_OBS_PER_POINT) std::fprintf(stderr, "  too many obs p %d\n", p);
+    }
     out->ba_status = st;
     out->ba_iters = rep.iterations;
     out->ba_points = P.num_points;
@@ -934,7 +1037,7 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
         int ne = 0;
         for (int m = begin_[q]; m < begin_[q + 1]; m++) {
             float x, y;
-            if (!project_norm(W[okf_[m]].T_wc, X, &x, &y)) {
+            if (!project_norm(kf_pose(okf_[m]), X, &x, &y)) {
                 e += 1e3, ne++;
                 continue;
             }
@@ -946,6 +1049,7 @@ bool Estimator::solve(EstFrameOut *out, bool init_ba)
             int good = 0;
             for (int m = begin_[q]; m < begin_[q + 1]; m++) {
                 float x, y;
+                if (okf_[m] >= (int)W.size()) continue;  // fixed map keyframe observation: the map is not edited here
                 const bool in = project_norm(W[okf_[m]].T_wc, X, &x, &y);
                 const double em = in ? o_.kf.focal * std::sqrt((x - ou_[m]) * (x - ou_[m]) + (y - ov_[m]) * (y - ov_[m])) : 1e3;
                 if (em <= o_.map.tl_out_px) {
