@@ -65,6 +65,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (o_.map.v2) o_.map.oriented = true;
     if (const char *e = std::getenv("E8_MAP_MODE")) o_.map.mode = std::atoi(e);
     if (const char *e = std::getenv("E8_MAP_MINAGE")) o_.map.min_age_s = std::atof(e);
+    if (const char *e = std::getenv("E8_PROX"))  // experiments: radius px, separation px, max Hamming
+        o_.map.prox = std::sscanf(e, "%f,%f,%d,%lf", &o_.map.prox_px, &o_.map.prox_sep_px, &o_.map.prox_max_hamming, &o_.map.prox_follow_s) >= 1;
     if (const char *e = std::getenv("E8_CBA"))  // experiments: free keyframes, min age s, min links, sigma rot rad, sigma pos m, min link points, max sigma yaw deg, max sigma pos m
         std::sscanf(e, "%d,%lf,%d,%lf,%lf,%d,%lf,%lf", &o_.map.cba_free, &o_.map.cba_min_age, &o_.map.cba_min_links, &o_.map.cba_sig_rot, &o_.map.cba_sig_pos,
                     &o_.map.cba_min_link_pts, &o_.map.cba_max_sig_yaw_deg, &o_.map.cba_max_sig_pos);
@@ -497,13 +499,49 @@ void Estimator::map_step(EstFrameOut *out)
                       st.dp, st.drot_deg);
         ev_.push_back(b);
     }
+    if (links.empty() && o_.map.mode == 2 && o_.map.prox && o_.map.prox_follow_s > 0 && have_corr_ && W.back().t - cba_ok_t_ < o_.map.prox_follow_s) {
+        // (D) stage 2 continued: the corrected pose predicts the map well enough for proximity links alone
+        const int np = map_.proximity(cur.T_wc, W.back().t, ft->second, cam_, o_.map, km_.landmarks(), assoc_, &links);
+        n_follow_ += np;
+        for (const auto &l : links) {
+            assoc_[l.first] = l.second;
+            map_.points()[l.second].n_assoc++;
+            n_assoc_links_++;
+            const MapPoint &p = map_.points()[l.second];
+            for (const auto &x : ft->second)
+                if (x.id == l.first) {
+                    char b[200];
+                    std::snprintf(b, sizeof b, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 2\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, x.x, x.y);
+                    ev_.push_back(b);
+                }
+        }
+        if (np > 0) {
+            char b[120];
+            std::snprintf(b, sizeof b, "estimator: map follow at %.6f: %d proximity links\n", W.back().t, np);
+            ev_.push_back(b);
+        }
+        return;
+    }
     if (links.empty()) return;
     n_assoc_ok_++;
+    const size_t n_pnp_links = links.size();
     if (o_.map.mode >= 1) {
         const bool agree = corr_update(W.back().t, st, o_.map.mode == 1);
         if (o_.map.mode == 2 && !agree) return;  // links only after two agreeing accepted PnP poses
+        if (o_.map.mode == 2 && o_.map.prox) {  // (D) stage 2: proximity association under the PnP pose
+            Pose Tp;
+            std::memcpy(Tp.R, st.R_wc, sizeof Tp.R);
+            std::memcpy(Tp.p, st.p_wc, sizeof Tp.p);
+            const size_t n0 = links.size();
+            const int np = map_.proximity(Tp, W.back().t, ft->second, cam_, o_.map, km_.landmarks(), assoc_, &links);
+            n_prox_ += np;
+            char b[160];
+            std::snprintf(b, sizeof b, "estimator: map proximity at %.6f: %zu pnp links + %d proximity\n", W.back().t, n0, np);
+            ev_.push_back(b);
+        }
     }
-    for (const auto &l : links) {
+    for (size_t li = 0; li < links.size(); li++) {
+        const auto &l = links[li];
         if (o_.map.mode == 1) {
         } else if (o_.map.v2 && o_.map.mode == 0) {  // an observation of the map point in this keyframe only
             for (const auto &x : ft->second)
@@ -519,7 +557,8 @@ void Estimator::map_step(EstFrameOut *out)
             if (x.id == l.first) f = &x;
         if (!f) continue;
         char b[200];  // tools/covis_check.py format (normalized coordinates)
-        std::snprintf(b, sizeof b, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 0\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, f->x, f->y);
+        std::snprintf(b, sizeof b, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f %d\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, f->x, f->y,
+                      li >= n_pnp_links ? 1 : 0);  // last field: 1 proximity link
         ev_.push_back(b);
     }
     char b[200];
@@ -571,6 +610,7 @@ void Estimator::covis_step(double t)
         return;
     }
     n_cba_ok_++;
+    cba_ok_t_ = t;
     corr_target_ = c;
     if (!have_corr_) corr_ = Corr();
     have_corr_ = true;
@@ -654,9 +694,9 @@ std::string Estimator::map_summary() const
     char b[520];
     std::snprintf(b, sizeof b,
                   "map %s: %zu keyframes %zu points, association attempts %ld accepted %ld (rejected: few matches %ld, pnp %ld, drift bound %ld), "
-                  "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld",
+                  "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld, proximity links %ld follow %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
-                  n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_);
+                  n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_, n_prox_, n_follow_);
     return b;
 }
 

@@ -10,7 +10,9 @@ distance of the current observation to the epipolar line, in px (focal 460, as V
 association whose error exceeds --bad px is counted wrong. Pairs with too little baseline
 (< --min-base m) are not judged (the epipolar line is ill-defined), nor pairs without GT.
 
-  covis_check.py RUN_DIR [RUN_DIR ...] [--bad 3] [--min-base 0.05]
+  covis_check.py RUN_DIR [RUN_DIR ...] [--bad 3] [--min-base 0.05] [--tag N]
+--tag: only lines whose last field is N (E8 map: 0 PnP link, 1 proximity link at the PnP keyframe,
+2 proximity link under the corrected pose).
 RUN_DIR = results/E3s5/<name>/<SEQ> (vins.log); GT: gt_openvins.csv, extrinsic: cam0 T_BS.
 """
 import argparse
@@ -80,7 +82,7 @@ def skew(v):
     return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
 
 
-def check(run, bad, min_base):
+def check(run, bad, min_base, tag=None):
     seq = os.path.basename(os.path.normpath(run))
     gt = read_gt(seq)
     Rbc, pbc = read_T_bc(seq)
@@ -88,6 +90,8 @@ def check(run, bad, min_base):
     lens = []
     for m in re.finditer(r"covis assoc (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (\d+)", open(os.path.join(run, "vins.log"), errors="replace").read()):
         tm, xm, ym, tc, uc, vc, n = (float(x) for x in m.groups())
+        if tag is not None and int(n) != tag:
+            continue
         a, b = pose_at(gt, tm), pose_at(gt, tc)
         if a is None or b is None:
             nogt += 1
@@ -119,10 +123,11 @@ def main():
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--bad", type=float, default=3.0)
     ap.add_argument("--min-base", type=float, default=0.05)
+    ap.add_argument("--tag", type=int)
     a = ap.parse_args()
     tot = [0, 0]
     for r in a.runs:
-        n, b = check(r, a.bad, a.min_base)
+        n, b = check(r, a.bad, a.min_base, a.tag)
         tot[0] += n
         tot[1] += b
     if len(a.runs) > 1:

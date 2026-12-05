@@ -472,6 +472,60 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
     return true;
 }
 
+int Map::proximity(const Pose &T, double t_cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
+                   const std::unordered_map<int, Landmark> &L, const std::unordered_map<int, int> &assoc,
+                   std::vector<std::pair<int, int>> *out) const
+{
+    const double cz[3] = {T.R[2], T.R[5], T.R[8]};
+    std::vector<char> host_ok(kf_.size(), 0);
+    for (size_t k = 0; k < kf_.size(); k++) {
+        const Pose &H = kf_[k].T_wc;
+        const double d[3] = {H.p[0] - T.p[0], H.p[1] - T.p[1], H.p[2] - T.p[2]};
+        const double hz[3] = {H.R[2], H.R[5], H.R[8]};
+        host_ok[k] = g3::norm(d) < o.radius_m && cz[0] * hz[0] + cz[1] * hz[1] + cz[2] * hz[2] > 0.5 && t_cur - kf_[k].t > o.min_age_s;
+    }
+    std::unordered_map<int, char> used_pt, used_tr, cur_ids;
+    for (const auto &l : *out) used_tr[l.first] = 1, used_pt[l.second] = 1;
+    for (const auto &f : feat) cur_ids[f.id] = 1;
+    const float r = o.prox_px / cam.fx, sep = o.prox_sep_px / cam.fx;
+    struct C {
+        int f, p;
+        float d;
+    };
+    std::vector<C> cand;
+    for (size_t i = 0; i < pt_.size(); i++) {
+        const MapPoint &p = pt_[i];
+        if (!host_ok[p.host] || used_pt.count((int)i) || L.count(p.track) || cur_ids.count(p.track)) continue;
+        float x, y;
+        if (!project_norm(T, p.X, &x, &y)) continue;
+        float d1 = 1e9f, d2 = 1e9f;
+        int b = -1;
+        for (size_t j = 0; j < feat.size(); j++) {
+            const float dx = feat[j].x - x, dy = feat[j].y - y;
+            if (std::abs(dx) > sep || std::abs(dy) > sep) continue;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            if (d < d1) d2 = d1, d1 = d, b = (int)j;
+            else if (d < d2) d2 = d;
+        }
+        if (b < 0 || d1 > r || d2 < sep) continue;
+        const KfFeat &f = feat[b];
+        if (assoc.count(f.id) || used_tr.count(f.id)) continue;
+        if (p.has_desc && f.has_desc && vio_hamming256(p.desc.data(), f.desc.data()) > o.prox_max_hamming) continue;
+        cand.push_back({b, (int)i, d1});
+    }
+    // one map point per feature: the nearest
+    std::sort(cand.begin(), cand.end(), [](const C &a, const C &b) { return a.d < b.d; });
+    std::unordered_map<int, char> taken;
+    int n = 0;
+    for (const auto &c : cand) {
+        if (taken.count(c.f)) continue;
+        taken[c.f] = 1;
+        out->push_back({feat[c.f].id, c.p});
+        n++;
+    }
+    return n;
+}
+
 void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
                     const std::unordered_map<int, Landmark> &L, const std::unordered_map<int, int> &assoc,
                     std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *out, AssocStats *st,

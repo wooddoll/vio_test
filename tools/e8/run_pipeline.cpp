@@ -121,6 +121,8 @@ int main(int argc, char **argv)
 
     EstimatorOptions eo;
     eo.kf.focal = kopt.focal;
+    if (const char *e = std::getenv("E8_FEAT"))  // experiments: KLT max features, min distance px (window BA keeps its 300-point cap)
+        std::sscanf(e, "%d,%f", &eo.fe.klt.max_features, &eo.fe.klt.min_distance);
     std::unique_ptr<Estimator> est;
     if (mode == "vio") est.reset(new Estimator(c, seq.T_bc(), seq.imu_rate(), eo));
     long n_kf_vio = 0;

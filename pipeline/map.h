@@ -106,7 +106,16 @@ struct MapOptions {
     double cba_max_dc_m = 0.5, cba_max_dc_deg = 5.0;  // change of the correction target per solve
     int cba_min_link_pts = 15;       // distinct relinked points
     double cba_max_sig_yaw_deg = 0.2, cba_max_sig_pos = 0.05;  // marginal std of the newest keyframe (1 px observations)
-    bool cba_writeback = false;      // keep the optimized poses and points in the map (off: each solve starts from the inserted map)
+    bool cba_writeback = false;
+    // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
+    // projects the nearby map points into the keyframe and each takes the single KLT feature within
+    // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when
+    // both have one). Multiplies the relinks the covis BA needs.
+    bool prox = false;
+    float prox_px = 3.0f, prox_sep_px = 6.0f;
+    int prox_max_hamming = 64;
+    double prox_follow_s = 0.0;  // > 0: keyframes without an agreeing PnP accept also take proximity links under the
+                                 // corrected pose while the last accepted covis BA is younger than this      // keep the optimized poses and points in the map (off: each solve starts from the inserted map)
 };
 
 struct CovisStats {
@@ -144,6 +153,11 @@ public:
                    std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *out, AssocStats *st,
                    std::vector<std::string> *cand_log = nullptr) const;
     const std::vector<MapKf> &keyframes() const { return kf_; }
+    // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
+    // to out, skipping tracks in skip and map points already in out
+    int proximity(const Pose &T, double t_cur, const std::vector<KfFeat> &feat, const VioCamera &cam, const MapOptions &o,
+                  const std::unordered_map<int, Landmark> &L, const std::unordered_map<int, int> &assoc,
+                  std::vector<std::pair<int, int>> *out) const;
     const std::vector<MapPoint> &points() const { return pt_; }
     std::vector<MapPoint> &points() { return pt_; }
 

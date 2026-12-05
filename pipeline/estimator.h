@@ -214,7 +214,8 @@ private:
     double raw_p_[3] = {0, 0, 0};  // previous raw output position (distance travelled)
     double corr_last_t_ = -1e9;
     long n_corr_set_ = 0, n_corr_disagree_ = 0;
-    long n_cba_ = 0, n_cba_ok_ = 0, n_cba_bound_ = 0;
+    long n_cba_ = 0, n_cba_ok_ = 0, n_cba_bound_ = 0, n_prox_ = 0, n_follow_ = 0;
+    double cba_ok_t_ = -1e9;
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still
     std::unordered_map<int, std::pair<float, float>> prev_uv_;
