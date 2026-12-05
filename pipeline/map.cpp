@@ -1,6 +1,7 @@
 #include "map.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -65,6 +66,7 @@ void Map::add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, cons
             pt_.push_back(p);
         }
         mk.obs.push_back({ip, o.x, o.y});
+        pt_[ip].n_obs++;
     }
     kf_.push_back(mk);  // one map keyframe per window keyframe (indices stay simple)
 }
@@ -136,6 +138,270 @@ bool inv3(const double *A, double *B)
 
 bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
 {
+    if (!o.cba_cont) return covis_core(o, focal, st);
+    const auto tic = std::chrono::steady_clock::now();
+    MapOptions ol = o;  // link solve: free block against the old linked keyframes only (no neighbours, no write-back)
+    ol.cba_cont = false, ol.cba_writeback = false;
+    CovisStats sl;
+    const bool ok = covis_core(ol, focal, &sl);
+    if (ok) distribute(sl.T_new, sl.k_link);
+    MapOptions orf = o;  // local refinement with the neighbours, written back
+    orf.cba_min_links = 1 << 30;
+    orf.cba_sig_rot = o.cba_ref_sig_rot, orf.cba_sig_pos = o.cba_ref_sig_pos;
+    CovisStats sr;
+    covis_core(orf, focal, &sr);
+    *st = sl;
+    st->nb = sr.nb, st->wb = sr.wb, st->dist = ok, st->dropped = sr.dropped;
+    st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
+    return ok;
+}
+
+void Map::distribute(const Pose &T_new, int k_link)
+{
+    const int K = (int)kf_.size();
+    if (k_link < 0 || k_link >= K - 1) return;
+    const Pose &C = kf_[K - 1].T_wc;
+    double D[9];
+    g3::mmt(T_new.R, C.R, D);
+    const double yaw = std::atan2(D[3], D[0]);
+    const double c0[3] = {C.p[0], C.p[1], C.p[2]}, dp[3] = {T_new.p[0] - C.p[0], T_new.p[1] - C.p[1], T_new.p[2] - C.p[2]};
+    std::vector<double> s(K, 0.0);
+    for (int k = k_link + 1; k < K; k++) s[k] = s[k - 1] + std::sqrt((kf_[k].T_wc.p[0] - kf_[k - 1].T_wc.p[0]) * (kf_[k].T_wc.p[0] - kf_[k - 1].T_wc.p[0]) +
+                                                                      (kf_[k].T_wc.p[1] - kf_[k - 1].T_wc.p[1]) * (kf_[k].T_wc.p[1] - kf_[k - 1].T_wc.p[1]) +
+                                                                      (kf_[k].T_wc.p[2] - kf_[k - 1].T_wc.p[2]) * (kf_[k].T_wc.p[2] - kf_[k - 1].T_wc.p[2]));
+    const double S = std::max(s[K - 1], 1e-9);
+    auto move = [&](double w, double *x) {  // x <- Rz(w yaw)(x - c0) + c0 + w dp
+        const double a = w * yaw, ca = std::cos(a), sa = std::sin(a);
+        const double rx = x[0] - c0[0], ry = x[1] - c0[1];
+        x[0] = ca * rx - sa * ry + c0[0] + w * dp[0];
+        x[1] = sa * rx + ca * ry + c0[1] + w * dp[1];
+        x[2] += w * dp[2];
+    };
+    std::vector<double> wk(K, 0.0);
+    for (int k = k_link + 1; k < K; k++) {
+        const double w = s[k] / S;
+        wk[k] = w;
+        Pose &T = kf_[k].T_wc;
+        move(w, T.p);
+        const double a = w * yaw, ca = std::cos(a), sa = std::sin(a);
+        const double Rz[9] = {ca, -sa, 0, sa, ca, 0, 0, 0, 1};
+        double R2[9];
+        g3::mm(Rz, T.R, R2);
+        std::memcpy(T.R, R2, sizeof R2);
+    }
+    for (auto &p : pt_) {
+        if (p.host <= k_link) continue;
+        double x[3] = {p.X[0], p.X[1], p.X[2]};
+        move(wk[p.host], x);
+        for (int a = 0; a < 3; a++) p.X[a] = (float)x[a];
+    }
+}
+
+void Map::extra_step(std::vector<KfFeat> &&det, const std::vector<std::pair<int, int>> &links, const MapOptions &o, float focal, XStats *st)
+{
+    const auto tic = std::chrono::steady_clock::now();
+    *st = XStats();
+    const int K = (int)kf_.size();
+    if (K == 0) return;
+    const int n = K - 1;
+    MapKf &N = kf_[n];
+    N.det = std::move(det);
+    N.det_pt.assign(N.det.size(), -1);
+    std::unordered_map<int, char> in_n;
+    for (const auto &ob : N.obs) in_n[ob.pt] = 1;
+    for (const auto &l : links) {  // relinks of detections accepted in the window
+        if (l.first < 0 || l.first >= (int)N.det.size() || l.second < 0 || l.second >= (int)pt_.size() || in_n.count(l.second)) continue;
+        const KfFeat &f = N.det[l.first];
+        N.obs.push_back({l.second, f.x, f.y});
+        N.det_pt[l.first] = l.second;
+        pt_[l.second].n_obs++, pt_[l.second].relinked = true;
+        in_n[l.second] = 1;
+        st->linked++;
+    }
+    const float tr = o.xp_track_px / focal;
+    for (size_t i = 0; i < N.det.size(); i++) {  // detections next to a KLT track are that track's point
+        if (N.det_pt[i] != -1) continue;
+        for (const auto &ob : N.obs)
+            if (std::abs(ob.x - N.det[i].x) < tr && std::abs(ob.y - N.det[i].y) < tr) {
+                N.det_pt[i] = -2;
+                break;
+            }
+    }
+    // grid of the free detections (normalized coordinates)
+    const float cell = 32.0f / focal;
+    std::unordered_map<long, std::vector<int>> grid;
+    auto key = [&](float x, float y) { return (long)std::floor(x / cell) * 100003L + (long)std::floor(y / cell); };
+    for (size_t i = 0; i < N.det.size(); i++)
+        if (N.det_pt[i] == -1) grid[key(N.det[i].x, N.det[i].y)].push_back((int)i);
+    const Pose &T = N.T_wc;
+    // (a) projection search: points seen by the newest map keyframes
+    std::unordered_map<int, char> cand;
+    for (int k = std::max(0, n - o.xp_proj_kf); k < n; k++)
+        for (const auto &ob : kf_[k].obs)
+            if (!in_n.count(ob.pt) && pt_[ob.pt].has_desc) cand[ob.pt] = 1;
+    std::vector<int> best_pt(N.det.size(), -1), best_d(N.det.size(), 1 << 20);
+    for (const auto &c : cand) {
+        const MapPoint &p = pt_[c.first];
+        double d[3] = {p.X[0] - T.p[0], p.X[1] - T.p[1], p.X[2] - T.p[2]}, Xc[3];
+        g3::mtv(T.R, d, Xc);
+        if (Xc[2] < 0.1) continue;
+        const float x = (float)(Xc[0] / Xc[2]), y = (float)(Xc[1] / Xc[2]);
+        int b1 = 1 << 20, b2 = 1 << 20, bi = -1;
+        const long cx = (long)std::floor(x / cell), cy = (long)std::floor(y / cell);
+        for (long gx = cx - 1; gx <= cx + 1; gx++)
+            for (long gy = cy - 1; gy <= cy + 1; gy++) {
+                auto it = grid.find(gx * 100003L + gy);
+                if (it == grid.end()) continue;
+                for (int i : it->second) {
+                    const KfFeat &f = N.det[i];
+                    const float r = o.xp_proj_px / focal * std::pow(o.xp_scale, (float)f.octave);
+                    if (std::abs(f.x - x) > r || std::abs(f.y - y) > r) continue;
+                    const int h = vio_hamming256(p.desc.data(), f.desc.data());
+                    if (h < b1) b2 = b1, b1 = h, bi = i;
+                    else if (h < b2) b2 = h;
+                }
+            }
+        if (bi < 0 || b1 > o.xp_hamming || (b2 < (1 << 20) && b1 > o.xp_ratio * b2)) continue;
+        if (b1 < best_d[bi]) best_d[bi] = b1, best_pt[bi] = c.first;
+    }
+    for (size_t i = 0; i < N.det.size(); i++) {
+        if (best_pt[i] < 0) continue;
+        N.obs.push_back({best_pt[i], N.det[i].x, N.det[i].y});
+        N.det_pt[i] = best_pt[i];
+        pt_[best_pt[i]].n_obs++;
+        static const bool xdbg = std::getenv("E8_XP_DBG") != nullptr;
+        if (xdbg) {
+            const MapPoint &p = pt_[best_pt[i]];
+            std::fprintf(stderr, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 6\n", kf_[p.host].t, p.hx, p.hy, N.t, N.det[i].x, N.det[i].y);
+        }
+        in_n[best_pt[i]] = 1;
+        st->proj++;
+    }
+    // (b) new points against the free detections of the previous keyframes. Triangulated with the raw VIO
+    // poses (VIO scale; map poses would hand a refinement bias on to the new points, which then pull the next
+    // refinement the same way), then moved into the map frame of the newest keyframe.
+    const Pose &Tn = o.xp_raw ? N.T_raw : N.T_wc;
+    Pose Ir;  // inverse of the raw pose
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) Ir.R[3 * r + c] = N.T_raw.R[3 * c + r];
+    g3::mv(Ir.R, N.T_raw.p, Ir.p);
+    for (double &x : Ir.p) x = -x;
+    const Pose Cn = compose(N.T_wc, Ir);
+    const double cn[3] = {Tn.p[0], Tn.p[1], Tn.p[2]};
+    const double epi = o.xp_epi_px / focal, rep = o.xp_reproj_px / focal;
+    for (int m = n - 1; m >= std::max(0, n - o.xp_prev); m--) {
+        MapKf &Mk = kf_[m];
+        static const int only_gap = std::getenv("E8_XP_ONLYGAP") ? std::atoi(std::getenv("E8_XP_ONLYGAP")) : 0;
+        if (Mk.det.empty() || (only_gap > 0 && n - m != only_gap)) continue;
+        const Pose &Tm = o.xp_raw ? Mk.T_raw : Mk.T_wc;
+        const double cm[3] = {Tm.p[0], Tm.p[1], Tm.p[2]};
+        const double bl[3] = {cn[0] - cm[0], cn[1] - cm[1], cn[2] - cm[2]};
+        if (g3::norm(bl) < 0.02) continue;
+        // world bearings of m's free detections
+        std::vector<int> fm;
+        std::vector<std::array<double, 3>> wm;
+        for (size_t j = 0; j < Mk.det.size(); j++) {  // all detections compete (a used partner must not leave a wrong one to win)
+            const double b[3] = {Mk.det[j].x, Mk.det[j].y, 1.0};
+            std::array<double, 3> w;
+            g3::mv(Tm.R, b, w.data());
+            fm.push_back((int)j), wm.push_back(w);
+        }
+        if (fm.empty()) continue;
+        std::vector<int> taken_m(Mk.det.size(), 0);
+        for (size_t i = 0; i < N.det.size(); i++) {
+            if (N.det_pt[i] != -1) continue;
+            const double b[3] = {N.det[i].x, N.det[i].y, 1.0};
+            double wn[3];
+            g3::mv(Tn.R, b, wn);
+            // epipolar plane through both centers and this ray
+            double nrm[3] = {bl[1] * wn[2] - bl[2] * wn[1], bl[2] * wn[0] - bl[0] * wn[2], bl[0] * wn[1] - bl[1] * wn[0]};
+            const double nn = g3::norm(nrm);
+            if (nn < 1e-9) continue;
+            for (auto &v : nrm) v /= nn;
+            int b1 = 1 << 20, b2 = 1 << 20, bj = -1;
+            for (size_t q = 0; q < fm.size(); q++) {
+                const auto &w = wm[q];
+                const double s = std::abs(nrm[0] * w[0] + nrm[1] * w[1] + nrm[2] * w[2]) / std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                if (s > epi) continue;
+                const int h = vio_hamming256(N.det[i].desc.data(), Mk.det[fm[q]].desc.data());
+                if (h < b1) b2 = b1, b1 = h, bj = (int)q;
+                else if (h < b2) b2 = h;
+            }
+            if (bj < 0 || b1 > o.xp_hamming || (b2 < (1 << 20) && b1 > o.xp_ratio * b2) || taken_m[fm[bj]]) continue;
+            const int used = Mk.det_pt[fm[bj]];
+            if (used == -2) continue;  // next to a KLT track in Mk: that track's point
+            if (used >= 0) {           // already a map point: fuse (one more observation), no new point
+                if (!in_n.count(used)) {
+                    N.obs.push_back({used, N.det[i].x, N.det[i].y});
+                    N.det_pt[i] = used, taken_m[fm[bj]] = 1;
+                    pt_[used].n_obs++;
+                    in_n[used] = 1;
+                    st->fused++;
+                }
+                continue;
+            }
+            // midpoint triangulation of cm + s wm, cn + t wn
+            const auto &w1 = wm[bj];
+            const double a = w1[0] * w1[0] + w1[1] * w1[1] + w1[2] * w1[2], bb = w1[0] * wn[0] + w1[1] * wn[1] + w1[2] * wn[2];
+            const double c = wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2];
+            const double dd = w1[0] * bl[0] + w1[1] * bl[1] + w1[2] * bl[2], e = wn[0] * bl[0] + wn[1] * bl[1] + wn[2] * bl[2];
+            const double den = a * c - bb * bb;
+            if (den < 1e-12) continue;
+            const double s1 = (dd * c - bb * e) / den, t1 = (bb * dd - a * e) / den;  // cm + s1 w1 ~ cn + t1 wn
+            if (s1 <= 0 || t1 <= 0) continue;
+            double X[3];
+            for (int k = 0; k < 3; k++) X[k] = 0.5 * (cm[k] + s1 * w1[k] + cn[k] + t1 * wn[k]);
+            const double cosp = bb / std::sqrt(a * c);
+            if (std::acos(std::max(-1.0, std::min(1.0, cosp))) * 180.0 / M_PI < o.xp_min_par_deg) continue;
+            auto reproj = [&](const Pose &P, const KfFeat &f) {
+                double d[3] = {X[0] - P.p[0], X[1] - P.p[1], X[2] - P.p[2]}, Xc[3];
+                g3::mtv(P.R, d, Xc);
+                if (Xc[2] < 0.1 || Xc[2] > 40.0) return 1e9;
+                return std::hypot(Xc[0] / Xc[2] - f.x, Xc[1] / Xc[2] - f.y);
+            };
+            const KfFeat &fmj = Mk.det[fm[bj]];
+            if (reproj(Tm, fmj) > rep || reproj(Tn, N.det[i]) > rep) continue;
+            if (o.xp_raw) {
+                double Xm[3];
+                g3::mv(Cn.R, X, Xm);
+                for (int k = 0; k < 3; k++) X[k] = Xm[k] + Cn.p[k];
+            }
+            MapPoint p;
+            const int ip = (int)pt_.size();
+            p.track = -1000000 - ip;  // no KLT track
+            p.host = m, p.hx = fmj.x, p.hy = fmj.y;
+            for (int k = 0; k < 3; k++) p.X[k] = (float)X[k];
+            p.desc = fmj.desc, p.has_desc = true;
+            p.n_obs = 2;
+            pt_.push_back(p);
+            Mk.obs.push_back({ip, fmj.x, fmj.y});
+            N.obs.push_back({ip, N.det[i].x, N.det[i].y});
+            Mk.det_pt[fm[bj]] = ip, N.det_pt[i] = ip, taken_m[fm[bj]] = 1;
+            static const bool xdbg2 = std::getenv("E8_XP_DBG") != nullptr;
+            if (xdbg2) {
+                double dN[3] = {X[0] - N.T_wc.p[0], X[1] - N.T_wc.p[1], X[2] - N.T_wc.p[2]}, Xc[3];
+                g3::mtv(N.T_wc.R, dN, Xc);
+                std::fprintf(stderr, "xpnew %.6f %.6f %.6f %.6f %.6f %.6f %d %.4f %d\n", Mk.t, fmj.x, fmj.y, N.t, N.det[i].x, N.det[i].y, n - m, Xc[2], fmj.octave);
+            }
+            st->created++;
+        }
+    }
+    const int drop = n - o.xp_prev - 1;  // detections are only needed by the newest keyframes
+    if (drop >= 0) {
+        std::vector<KfFeat>().swap(kf_[drop].det);
+        std::vector<int>().swap(kf_[drop].det_pt);
+    }
+    st->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tic).count();
+}
+
+bool Map::covis_core(const MapOptions &o, float focal, CovisStats *st)
+{
+    const auto tic = std::chrono::steady_clock::now();
+    struct Timer {
+        std::chrono::steady_clock::time_point t0;
+        CovisStats *s;
+        ~Timer() { s->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+    } timer{tic, st};
     *st = CovisStats();
     const int K = (int)kf_.size();
     const int F = std::min(o.cba_free, K);
@@ -159,8 +425,22 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
     }
     std::sort(old_cnt.rbegin(), old_cnt.rend());
     if ((int)old_cnt.size() > o.cba_max_fixed) old_cnt.resize(o.cba_max_fixed);
+    for (const auto &c : old_cnt) st->k_link = std::max(st->k_link, c.second);
     std::vector<char> is_fixed(K, 0);
     for (const auto &c : old_cnt) is_fixed[c.second] = 1;
+    if (o.cba_cont) {  // neighbouring map keyframes sharing points with the free ones (all observations, fixed)
+        std::vector<std::pair<int, int>> nb;
+        for (int k = 0; k < f0; k++) {
+            if (is_fixed[k]) continue;
+            int c = 0;
+            for (const auto &ob : kf_[k].obs) c += pl.count(ob.pt) > 0;
+            if (c >= o.cba_nb_min) nb.push_back({c, k});
+        }
+        std::sort(nb.rbegin(), nb.rend());
+        if ((int)nb.size() > o.cba_nb_max) nb.resize(o.cba_nb_max);
+        for (const auto &c : nb) is_fixed[c.second] = 2;
+        st->nb = (int)nb.size();
+    }
     // points tied to the fixed keyframes (linked points)
     std::vector<char> linked(pts.size(), 0);
     for (const auto &c : old_cnt)
@@ -170,6 +450,7 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
         int kf, lp;  // map keyframe, local point
         double x, y;
         bool free;
+        bool out = false;  // continuous refinement: residual above cba_out_px at the midpoint, dropped
     };
     std::vector<Ob> obs;
     std::vector<int> nobs(pts.size(), 0);
@@ -178,15 +459,22 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
         if (!fr && !is_fixed[k]) continue;
         for (const auto &ob : kf_[k].obs) {
             auto it = pl.find(ob.pt);
-            if (it == pl.end() || (!fr && !pt_[ob.pt].relinked)) continue;  // fixed keyframes join only through the relinks
+            if (it == pl.end() || (!fr && is_fixed[k] == 1 && !pt_[ob.pt].relinked)) continue;  // old fixed keyframes join only through the relinks
             obs.push_back({k, it->second, ob.x, ob.y, fr});
             nobs[it->second]++;
         }
     }
+    auto min_obs = [&]() {  // points with fewer observations stay out of the solve (weak, nearly singular)
+        if (o.cba_min_obs > 2)
+            for (auto &c : nobs)
+                if (c < o.cba_min_obs) c = 0;
+    };
+    min_obs();
     for (const auto &ob : obs) st->links += ob.free && linked[ob.lp];
     for (size_t j = 0; j < pts.size(); j++) st->link_pts += linked[j] && nobs[j] >= 2;
     st->free = F, st->fixed = (int)old_cnt.size(), st->points = (int)pts.size(), st->obs = (int)obs.size();
-    if (st->links < o.cba_min_links || (int)old_cnt.size() < o.cba_min_fixed || st->link_pts < o.cba_min_link_pts) {
+    const bool have_links = st->links >= o.cba_min_links && (int)old_cnt.size() >= o.cba_min_fixed && st->link_pts >= o.cba_min_link_pts;
+    if (!have_links && !(o.cba_cont && st->nb > 0)) {
         st->reject = 1;
         return false;
     }
@@ -210,7 +498,7 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
     auto cost = [&](const std::vector<Pose> &TT, const std::vector<std::array<double, 3>> &XX) {
         double c = 0;
         for (const auto &ob : obs) {
-            if (nobs[ob.lp] < 2) continue;
+            if (nobs[ob.lp] < 2 || ob.out) continue;
             const Pose &P = pose_of(TT, ob.kf);
             double d[3] = {XX[ob.lp][0] - P.p[0], XX[ob.lp][1] - P.p[1], XX[ob.lp][2] - P.p[2]}, Xc[3];
             g3::mtv(P.R, d, Xc);
@@ -234,8 +522,26 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
     st->cost0 = c_cur;
     const size_t P = pts.size();
     bool have_cov = false;
+    std::vector<std::array<double, 9>> Hinv_fin;
+    std::vector<char> pok_fin;
+    int n_out = 0;
     for (int it = 0; it <= o.cba_iters; it++) {
         const bool final_pass = it == o.cba_iters;  // linearization at the solution for the marginal covariance
+        if (o.cba_cont && o.cba_out_px > 0 && it == o.cba_iters / 2) {  // drop the outliers once (as ORB-SLAM's local BA), then continue
+            const double thr = o.cba_out_px / focal;
+            for (auto &ob : obs) {
+                if (ob.out || nobs[ob.lp] < 2) continue;
+                const Pose &Pk = pose_of(T, ob.kf);
+                double d[3] = {X[ob.lp][0] - Pk.p[0], X[ob.lp][1] - Pk.p[1], X[ob.lp][2] - Pk.p[2]}, Xc[3];
+                g3::mtv(Pk.R, d, Xc);
+                if (Xc[2] < 1e-3 || std::hypot(Xc[0] / Xc[2] - ob.x, Xc[1] / Xc[2] - ob.y) > thr) ob.out = true, n_out++;
+            }
+            std::fill(nobs.begin(), nobs.end(), 0);
+            for (const auto &ob : obs)
+                if (!ob.out) nobs[ob.lp]++;
+            min_obs();
+            c_cur = cost(T, X);
+        }
         const double lam = final_pass ? 0.0 : lambda;
         std::vector<double> Hcc(n * n, 0.0), bc(n, 0.0);
         std::vector<std::array<double, 9>> Hpp(P);
@@ -247,7 +553,7 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
         };
         std::vector<Blk> cp;
         for (const auto &ob : obs) {
-            if (nobs[ob.lp] < 2) continue;
+            if (nobs[ob.lp] < 2 || ob.out) continue;
             const Pose &Pk = pose_of(T, ob.kf);
             double d[3] = {X[ob.lp][0] - Pk.p[0], X[ob.lp][1] - Pk.p[1], X[ob.lp][2] - Pk.p[2]}, Xc[3];
             g3::mtv(Pk.R, d, Xc);
@@ -365,6 +671,7 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
                 }
             }
         }
+        if (final_pass) Hinv_fin = Hinv, pok_fin = pok;  // point covariances with the poses held (free from the Schur step)
         if (final_pass) {  // marginal covariance of the newest keyframe: columns of S^-1
             for (int q = 0; q < 4; q++) {
                 std::vector<double> A = S, e(n, 0.0);
@@ -410,9 +717,67 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
         }
     }
     st->cost1 = c_cur;
+    auto do_wb = [&]() {  // continuous refinement: write back when the change is sane
+        if (!o.cba_cont || st->cost1 > st->cost0) return;
+        double mdp = 0, mdr = 0;
+        for (int f = 0; f < F; f++) {
+            const Pose &A = kf_[f0 + f].T_wc, &B = T[f];
+            double D[9];
+            g3::mmt(B.R, A.R, D);
+            mdr = std::max(mdr, std::abs(std::atan2(D[3], D[0])) * 180.0 / M_PI);
+            mdp = std::max(mdp, std::sqrt((B.p[0] - A.p[0]) * (B.p[0] - A.p[0]) + (B.p[1] - A.p[1]) * (B.p[1] - A.p[1]) + (B.p[2] - A.p[2]) * (B.p[2] - A.p[2])));
+        }
+        static const bool wdbg = std::getenv("E8_WB_DBG") != nullptr;
+        if (wdbg) std::fprintf(stderr, "wbdbg t %.3f dp %.4f dr %.3f cost %.4g -> %.4g P %zu obs %zu out %d nb %d iters %d\n", kf_[K - 1].t, mdp, mdr, st->cost0, st->cost1, P, obs.size(), n_out, st->nb, st->iters);
+        if (mdp < o.cba_wb_max_m && mdr < o.cba_wb_max_deg) {
+            st->wb = true;
+            for (const auto &ob : obs) {  // outlier observations leave the map
+                if (!ob.out) continue;
+                auto &v = kf_[ob.kf].obs;
+                for (size_t q = 0; q < v.size(); q++)
+                    if (v[q].pt == pts[ob.lp]) {
+                        v.erase(v.begin() + q);
+                        pt_[pts[ob.lp]].n_obs--;
+                        st->dropped++;
+                        break;
+                    }
+            }
+            for (int f = 0; f < F; f++) kf_[f0 + f].T_wc = T[f];
+            std::vector<int> first(P, -1);
+            std::vector<float> par(P, 0.0f);
+            for (const auto &ob : obs) {  // largest ray angle against the first observation in the problem
+                if (nobs[ob.lp] < 2 || ob.out) continue;
+                const Pose &Pk = pose_of(T, ob.kf);
+                if (first[ob.lp] < 0) {
+                    first[ob.lp] = ob.kf;
+                    continue;
+                }
+                const Pose &P0 = pose_of(T, first[ob.lp]);
+                const double a[3] = {X[ob.lp][0] - P0.p[0], X[ob.lp][1] - P0.p[1], X[ob.lp][2] - P0.p[2]};
+                const double b[3] = {X[ob.lp][0] - Pk.p[0], X[ob.lp][1] - Pk.p[1], X[ob.lp][2] - Pk.p[2]};
+                const double c = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / std::max(g3::norm(a) * g3::norm(b), 1e-12);
+                par[ob.lp] = std::max(par[ob.lp], (float)(std::acos(std::max(-1.0, std::min(1.0, c))) * 180.0 / M_PI));
+            }
+            for (size_t j = 0; j < P; j++) {
+                if (nobs[j] < 2) continue;
+                MapPoint &mp = pt_[pts[j]];
+                for (int a = 0; a < 3; a++) mp.X[a] = (float)X[j][a];
+                mp.par_deg = std::max(mp.par_deg, par[j]);
+                if (j < pok_fin.size() && pok_fin[j]) {
+                    const double *Hi = Hinv_fin[j].data();
+                    mp.sigma = (float)std::sqrt(std::max(Hi[0] + Hi[4] + Hi[8], 0.0));
+                }
+            }
+        }
+    };
+    if (!have_links) {  // no revisit links: plain local refinement
+        do_wb();
+        st->reject = 1;
+        return false;
+    }
     // link observations within the inlier threshold
     for (const auto &ob : obs) {
-        if (!ob.free || !linked[ob.lp] || nobs[ob.lp] < 2) continue;
+        if (!ob.free || !linked[ob.lp] || nobs[ob.lp] < 2 || ob.out) continue;
         const Pose &Pk = pose_of(T, ob.kf);
         double d[3] = {X[ob.lp][0] - Pk.p[0], X[ob.lp][1] - Pk.p[1], X[ob.lp][2] - Pk.p[2]}, Xc[3];
         g3::mtv(Pk.R, d, Xc);
@@ -439,7 +804,7 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
             int nb = 0;
             double sb = 0, sa = 0;
             for (const auto &ob : obs) {
-                if (!linked[ob.lp] || nobs[ob.lp] < 2) continue;
+                if (!linked[ob.lp] || nobs[ob.lp] < 2 || ob.out) continue;
                 auto rep = [&](const Pose &Pk, const double *Xw) {
                     double d[3] = {Xw[0] - Pk.p[0], Xw[1] - Pk.p[1], Xw[2] - Pk.p[2]}, Xc[3];
                     g3::mtv(Pk.R, d, Xc);
@@ -463,7 +828,8 @@ bool Map::covis_ba(const MapOptions &o, float focal, CovisStats *st)
         return false;
     }
     st->ok = true;
-    if (o.cba_writeback) {
+    do_wb();  // with links only after the gates passed (a wrong link must not bend the map)
+    if (o.cba_writeback && !st->wb) {
         for (int f = 0; f < F; f++) kf_[f0 + f].T_wc = T[f];
         for (size_t j = 0; j < P; j++)
             if (nobs[j] >= 2)
@@ -554,6 +920,7 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
     for (size_t i = 0; i < pt_.size(); i++) {
         const MapPoint &p = pt_[i];
         if (!p.has_desc || !host_ok[p.host] || L.count(p.track) || cur_ids.count(p.track)) continue;  // no descriptor / its own track is still alive
+        if (o.mat_only && (p.n_obs < o.mat_nobs || p.sigma < 0 || p.sigma > o.mat_sig)) continue;  // immature
         float x, y;
         if (!project_norm(T, p.X, &x, &y)) continue;
         st->candidates++;
@@ -638,6 +1005,13 @@ void Map::associate(const Keyframe &cur, const std::vector<KfFeat> &feat, const 
     }
     for (int i = 0; i < n; i++)
         if (inl[i]) out->push_back({feat[m[i].f].id, m[i].p});
+    static const bool mdbg = std::getenv("E8_MAT_DBG") != nullptr;
+    if (mdbg)
+        for (int i = 0; i < n; i++)
+            if (inl[i]) {
+                const MapPoint &p = pt_[m[i].p];
+                std::fprintf(stderr, "matdbg %.3f nobs %d sigma %.4f par %.2f age %.1f\n", cur.t, p.n_obs, p.sigma, p.par_deg, cur.t - kf_[p.host].t);
+            }
 }
 
 }  // namespace pipe

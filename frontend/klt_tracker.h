@@ -73,6 +73,8 @@ public:
     // Drop the tracks with keep[i] == 0 (e.g. epipolar outliers); their lengths go to died.
     // Returns the number removed.
     int reject(const std::vector<unsigned char> &keep, std::vector<int> *died);
+    // Change the corner budget and spacing for the next detections (existing tracks are kept).
+    void set_density(int max_features, float min_distance) { opt_.max_features = max_features, opt_.min_distance = min_distance; }
 
 private:
     void detect(const cv::Mat &img, KltFrameStats *st);

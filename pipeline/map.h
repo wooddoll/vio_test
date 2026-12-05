@@ -45,6 +45,8 @@ struct MapKf {
     Pose T_wc;   // map frame (mode 2: the raw pose through the map correction at insertion, then covis BA)
     Pose T_raw;  // raw VIO pose when it left the window
     std::vector<MapKfObs> obs;
+    std::vector<KfFeat> det;  // extra points: ORB detections (kept while the keyframe is among the newest)
+    std::vector<int> det_pt;  // map point of each detection, -1 free, -2 next to a KLT track
 };
 
 struct MapPoint {
@@ -56,6 +58,9 @@ struct MapPoint {
     bool has_desc = true;
     bool relinked = false;  // a later track was tied to it by the descriptor matching (revisit)
     int n_assoc = 0;
+    int n_obs = 0;          // map keyframes observing it
+    float sigma = -1.0f;    // m, sqrt(trace(Hpp^-1)) of its last covis BA (poses held; 1 px observations); < 0: never refined
+    float par_deg = 0.0f;   // largest ray angle between its observations seen in a covis BA
 };
 
 struct MapOptions {
@@ -107,6 +112,34 @@ struct MapOptions {
     int cba_min_link_pts = 15;       // distinct relinked points
     double cba_max_sig_yaw_deg = 0.2, cba_max_sig_pos = 0.05;  // marginal std of the newest keyframe (1 px observations)
     bool cba_writeback = false;
+    // continuous covis BA (user design 2026-12-05, "separate" structure): every keyframe entering the map
+    // runs a local covis BA (newest cba_free map keyframes and their points free; up to cba_nb_max
+    // neighbouring map keyframes sharing >= cba_nb_min points fixed; old relinked keyframes as above) and
+    // writes the refined poses and points back. Each refined point keeps sigma (from Hpp^-1, free in
+    // the Schur step), n_obs and parallax; with mat_only the relocalization matching uses only mature
+    // points (n_obs >= mat_nobs, 0 <= sigma <= mat_sig). The output correction still needs the link gates.
+    bool cba_cont = false;
+    double cba_ref_sig_rot = 0.003, cba_ref_sig_pos = 0.01;
+    double cba_out_px = 3.0;
+    int cba_min_obs = 2;      // points with fewer observations in the problem are left out  // refinement: observations above this at the midpoint are dropped (and removed from the map on write-back)  // refinement: VIO relative pose prior per edge (realistic, not inflated)
+    int cba_nb_max = 10, cba_nb_min = 10;
+    double cba_wb_max_m = 0.3, cba_wb_max_deg = 3.0;  // largest change of a free keyframe to accept a write-back
+    bool mat_only = false;
+    int mat_nobs = 3;
+    double mat_sig = 0.05;
+    // extra points (user design 2026-12-05): ORB detections of each keyframe (not next to a KLT track)
+    // become map points. A keyframe entering the map first takes observations of the points seen by
+    // the newest xp_proj_kf map keyframes (projection search, so points gain observations and mature),
+    // then its free detections are matched to the free detections of the previous xp_prev map
+    // keyframes (Hamming, ratio, epipolar) and triangulated (parallax, reprojection checks).
+    bool xpts = false;
+    int xp_features = 500;
+    int xp_prev = 5, xp_proj_kf = 10;
+    int xp_hamming = 50;
+    float xp_ratio = 0.8f;
+    float xp_epi_px = 2.0f, xp_reproj_px = 2.0f, xp_proj_px = 4.0f, xp_track_px = 3.0f;
+    float xp_min_par_deg = 1.5f, xp_scale = 1.2f;
+    bool xp_raw = true;  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
     // prox_px whose second-nearest feature is at least prox_sep_px away (loose descriptor check when
@@ -124,6 +157,17 @@ struct CovisStats {
     Pose T_new;  // optimized pose of the newest map keyframe
     double cost0 = 0, cost1 = 0;
     bool ok = false;
+    int nb = 0;          // neighbouring fixed keyframes (continuous mode)
+    bool wb = false;     // refined poses / points written back
+    double ms = 0;       // solve time
+    int k_link = -1;     // newest old (linked, fixed) map keyframe
+    bool dist = false;   // links accepted and distributed over the map (continuous mode)
+    int dropped = 0;     // outlier observations removed from the map
+};
+
+struct XStats {
+    int proj = 0, created = 0, linked = 0, fused = 0;
+    double ms = 0;
 };
 
 struct AssocStats {
@@ -145,6 +189,13 @@ public:
                       const std::unordered_map<int, int> &assoc, const Pose *C = nullptr);
     // Mode 2 covis BA on the newest map keyframes (see MapOptions); writes back when st->ok.
     bool covis_ba(const MapOptions &o, float focal, CovisStats *st);
+    // continuous mode, accepted links: move the map keyframes after k_link (the newest linked old keyframe)
+    // toward the solved pose of the newest one, in proportion to the path length from k_link (4-DoF, about
+    // the newest keyframe), and their hosted points with them (cheap stand-in for a pose graph)
+    void distribute(const Pose &T_new, int k_link);
+    // Extra points of the newest map keyframe: det = its ORB detections, links = (detection, map point)
+    // accepted by the relocalization matching while it was in the window (relinks).
+    void extra_step(std::vector<KfFeat> &&det, const std::vector<std::pair<int, int>> &links, const MapOptions &o, float focal, XStats *st);
     // Matches of the newest keyframe (pose solved, features with descriptors) to the map.
     // skip: track ids that must not be matched (live landmarks of the window, existing
     // associations). New associations (track id, map point) go to out.
@@ -162,6 +213,7 @@ public:
     std::vector<MapPoint> &points() { return pt_; }
 
 private:
+    bool covis_core(const MapOptions &o, float focal, CovisStats *st);
     std::vector<MapKf> kf_;
     std::vector<MapPoint> pt_;
     std::unordered_map<int, int> by_track_;

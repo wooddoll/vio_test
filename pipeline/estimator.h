@@ -215,6 +215,19 @@ private:
     double corr_last_t_ = -1e9;
     long n_corr_set_ = 0, n_corr_disagree_ = 0;
     long n_cba_ = 0, n_cba_ok_ = 0, n_cba_bound_ = 0, n_prox_ = 0, n_follow_ = 0;
+    long n_cbc_ = 0, n_cbc_wb_ = 0;
+    double sum_cbc_ms_ = 0, max_cbc_ms_ = 0;
+    int mat_only_env_ = 0;
+    int xp_raw_env_ = 1;
+    std::unordered_map<long, std::vector<std::pair<int, int>>> xlinks_;  // window keyframe -> (ORB detection, map point) relinks
+    long n_xp_proj_ = 0, n_xp_new_ = 0, n_xp_link_ = 0, n_xp_ = 0;
+    double sum_xp_ms_ = 0;
+    // feature warm-up (reports/E8.md feature count): base density until feat_warm_s after the
+    // initialization, then feat_max / feat_mindist (300 features reset 3/33 runs right after init)
+    double feat_warm_s_ = -1.0;
+    int feat_max_ = 0;
+    float feat_mindist_ = 0.0f;
+    bool feat_dense_ = false;
     double cba_ok_t_ = -1e9;
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still

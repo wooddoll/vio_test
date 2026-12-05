@@ -48,6 +48,7 @@ public:
     // img: 8-bit grayscale; imu: samples since the previous frame; bg: gyro bias estimate.
     void process(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, const float bg[3], FrameObs *out);
     const cv::Mat &image() const { return img_; }  // the (LUT-normalized) image of the last frame
+    void set_density(int max_features, float min_distance) { trk_.set_density(max_features, min_distance); }
 
 private:
     VioCamera cam_;

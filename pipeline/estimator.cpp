@@ -70,6 +70,16 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (const char *e = std::getenv("E8_CBA"))  // experiments: free keyframes, min age s, min links, sigma rot rad, sigma pos m, min link points, max sigma yaw deg, max sigma pos m
         std::sscanf(e, "%d,%lf,%d,%lf,%lf,%d,%lf,%lf", &o_.map.cba_free, &o_.map.cba_min_age, &o_.map.cba_min_links, &o_.map.cba_sig_rot, &o_.map.cba_sig_pos,
                     &o_.map.cba_min_link_pts, &o_.map.cba_max_sig_yaw_deg, &o_.map.cba_max_sig_pos);
+    if (const char *e = std::getenv("E8_XPTS"))  // experiments: ORB features, previous keyframes, projection keyframes, max Hamming
+        o_.map.xpts = std::sscanf(e, "%d,%d,%d,%d,%d,%f", &o_.map.xp_features, &o_.map.xp_prev, &o_.map.xp_proj_kf, &o_.map.xp_hamming, &xp_raw_env_,
+                                  &o_.map.xp_min_par_deg) >= 1;
+    o_.map.xp_raw = xp_raw_env_ != 0;
+    if (const char *e = std::getenv("E8_FEATW"))  // experiments: dense KLT max features, min distance px, seconds after init
+        std::sscanf(e, "%d,%f,%lf", &feat_max_, &feat_mindist_, &feat_warm_s_);
+    if (const char *e = std::getenv("E8_CBC"))  // continuous covis BA: neighbours max, min shared points, mature only, mature n_obs, mature sigma m
+        o_.map.cba_cont = std::sscanf(e, "%d,%d,%d,%d,%lf,%lf,%lf,%d", &o_.map.cba_nb_max, &o_.map.cba_nb_min, &mat_only_env_, &o_.map.mat_nobs, &o_.map.mat_sig,
+                                      &o_.map.cba_ref_sig_rot, &o_.map.cba_ref_sig_pos, &o_.map.cba_min_obs) >= 1;
+    o_.map.mat_only = mat_only_env_ != 0;
     if (const char *e = std::getenv("E8_MAPCORR"))  // experiments: agree m, agree deg, agree s, step m, step deg
         std::sscanf(e, "%lf,%lf,%lf,%lf,%lf", &o_.map.agree_dp, &o_.map.agree_drot_deg, &o_.map.agree_s, &o_.map.step_m, &o_.map.step_deg);
     if (const char *e = std::getenv("E8_MAPOPT"))  // experiments: search px, max Hamming, ratio, PnP threshold px
@@ -435,8 +445,9 @@ void Estimator::make_feat(const FrameObs &fo)
             ev_.push_back(b);
         }
     }
-    if (o_.map.v2 && img_) {  // ORB pyramid detections of this keyframe (matched against the map)
-        if (orb2_.empty()) orb2_ = cv::ORB::create(o_.map.v2_features, o_.map.v2_scale, o_.map.v2_levels);
+    if ((o_.map.v2 || o_.map.xpts) && img_) {  // ORB pyramid detections of this keyframe (matched against the map / extra points)
+        if (orb2_.empty())
+            orb2_ = o_.map.xpts ? cv::ORB::create(o_.map.xp_features, o_.map.xp_scale, 8) : cv::ORB::create(o_.map.v2_features, o_.map.v2_scale, o_.map.v2_levels);
         std::vector<cv::KeyPoint> dk;
         cv::Mat dd;
         orb2_->detectAndCompute(*img_, cv::noArray(), dk, dd);
@@ -449,8 +460,10 @@ void Estimator::make_feat(const FrameObs &fo)
         O.clear();
         for (int i = 0; i < n && i < dd.rows; i++) {
             if (!okb[i] || !(bz[i] > 0)) continue;
+            static const int max_oct = std::getenv("E8_XP_MAXOCT") ? std::atoi(std::getenv("E8_XP_MAXOCT")) : 99;
+            if (dk[i].octave > max_oct) continue;
             KfFeat f;
-            f.id = -(i + 1);
+            f.id = -(int)O.size() - 1;  // -(vector index + 1)
             f.u = uu[i], f.v = vv[i], f.x = bx[i] / bz[i], f.y = by[i] / bz[i];
             f.octave = dk[i].octave;
             std::memcpy(f.desc.data(), dd.ptr<uint8_t>(i), 32);
@@ -466,6 +479,7 @@ void Estimator::make_feat(const FrameObs &fo)
     };
     for (auto it = feat_.begin(); it != feat_.end();) it = in_window(it->first) ? std::next(it) : feat_.erase(it);
     for (auto it = orbfeat_.begin(); it != orbfeat_.end();) it = in_window(it->first) ? std::next(it) : orbfeat_.erase(it);
+    for (auto it = xlinks_.begin(); it != xlinks_.end();) it = in_window(it->first) ? std::next(it) : xlinks_.erase(it);
     for (auto it = mobs_.begin(); it != mobs_.end();) it = in_window(it->first) ? std::next(it) : mobs_.erase(it);
 }
 
@@ -483,12 +497,24 @@ void Estimator::map_step(EstFrameOut *out)
     }
     auto ft = o_.map.v2 ? orbfeat_.find(W.back().index) : feat_.find(W.back().index);
     if (ft == (o_.map.v2 ? orbfeat_.end() : feat_.end()) || map_.points().empty()) return;
+    std::vector<KfFeat> comb;  // extra points: KLT features and ORB detections (ids -(i+1)) of this keyframe
+    const std::vector<KfFeat> *FV = &ft->second;
+    if (o_.map.xpts) {
+        comb = ft->second;
+        auto ot = orbfeat_.find(W.back().index);
+        if (ot != orbfeat_.end()) comb.insert(comb.end(), ot->second.begin(), ot->second.end());
+        FV = &comb;
+    }
     std::vector<std::pair<int, int>> links;
     AssocStats st;
     static const bool log_cand = std::getenv("E8_MAP_LOGCAND") != nullptr;
     Keyframe cur = W.back();
-    if (o_.map.mode == 2) cur.T_wc = compose(corr_pose(), cur.T_wc);  // the map is in the corrected frame
-    map_.associate(cur, ft->second, cam_, o_.map, km_.landmarks(), assoc_, mem_, &links, &st, log_cand ? &ev_ : nullptr);
+    if (o_.map.mode == 2) {  // the map is in the corrected frame (continuous covis BA: the refined frame of the last map keyframe)
+        Pose C = corr_pose();
+        if (o_.map.cba_cont && !map_.keyframes().empty()) C = compose(map_.keyframes().back().T_wc, inverse(map_.keyframes().back().T_raw));
+        cur.T_wc = compose(C, cur.T_wc);
+    }
+    map_.associate(cur, *FV, cam_, o_.map, km_.landmarks(), assoc_, mem_, &links, &st, log_cand ? &ev_ : nullptr);
     if (st.candidates == 0) return;
     n_assoc_try_++;
     rej_[st.reject]++;
@@ -501,14 +527,14 @@ void Estimator::map_step(EstFrameOut *out)
     }
     if (links.empty() && o_.map.mode == 2 && o_.map.prox && o_.map.prox_follow_s > 0 && have_corr_ && W.back().t - cba_ok_t_ < o_.map.prox_follow_s) {
         // (D) stage 2 continued: the corrected pose predicts the map well enough for proximity links alone
-        const int np = map_.proximity(cur.T_wc, W.back().t, ft->second, cam_, o_.map, km_.landmarks(), assoc_, &links);
+        const int np = map_.proximity(cur.T_wc, W.back().t, *FV, cam_, o_.map, km_.landmarks(), assoc_, &links);
         n_follow_ += np;
         for (const auto &l : links) {
             assoc_[l.first] = l.second;
             map_.points()[l.second].n_assoc++;
             n_assoc_links_++;
             const MapPoint &p = map_.points()[l.second];
-            for (const auto &x : ft->second)
+            for (const auto &x : *FV)
                 if (x.id == l.first) {
                     char b[200];
                     std::snprintf(b, sizeof b, "covis assoc %.6f %.6f %.6f %.6f %.6f %.6f 2\n", map_.keyframes()[p.host].t, p.hx, p.hy, W.back().t, x.x, x.y);
@@ -533,7 +559,7 @@ void Estimator::map_step(EstFrameOut *out)
             std::memcpy(Tp.R, st.R_wc, sizeof Tp.R);
             std::memcpy(Tp.p, st.p_wc, sizeof Tp.p);
             const size_t n0 = links.size();
-            const int np = map_.proximity(Tp, W.back().t, ft->second, cam_, o_.map, km_.landmarks(), assoc_, &links);
+            const int np = map_.proximity(Tp, W.back().t, *FV, cam_, o_.map, km_.landmarks(), assoc_, &links);
             n_prox_ += np;
             char b[160];
             std::snprintf(b, sizeof b, "estimator: map proximity at %.6f: %zu pnp links + %d proximity\n", W.back().t, n0, np);
@@ -544,8 +570,10 @@ void Estimator::map_step(EstFrameOut *out)
         const auto &l = links[li];
         if (o_.map.mode == 1) {
         } else if (o_.map.v2 && o_.map.mode == 0) {  // an observation of the map point in this keyframe only
-            for (const auto &x : ft->second)
+            for (const auto &x : *FV)
                 if (x.id == l.first) mobs_[W.back().index].push_back({l.second, x.x, x.y});
+        } else if (l.first < 0) {  // ORB detection: becomes an observation when the keyframe enters the map
+            xlinks_[W.back().index].push_back({-l.first - 1, l.second});
         } else {
             assoc_[l.first] = l.second;
         }
@@ -553,7 +581,7 @@ void Estimator::map_step(EstFrameOut *out)
         MapPoint &p = map_.points()[l.second];
         p.n_assoc++;
         const KfFeat *f = nullptr;
-        for (const auto &x : ft->second)
+        for (const auto &x : *FV)
             if (x.id == l.first) f = &x;
         if (!f) continue;
         char b[200];  // tools/covis_check.py format (normalized coordinates)
@@ -579,6 +607,7 @@ void Estimator::covis_step(double t)
 {
     CovisStats cs;
     const bool ran = map_.covis_ba(o_.map, o_.kf.focal, &cs);
+    n_cbc_++, sum_cbc_ms_ += cs.ms, max_cbc_ms_ = std::max(max_cbc_ms_, cs.ms), n_cbc_wb_ += cs.wb;
     if (cs.reject == 1 && (cs.links < o_.map.cba_min_links || cs.fixed < o_.map.cba_min_fixed)) return;  // nothing to tie to
     n_cba_++;
     char b[420];
@@ -691,12 +720,56 @@ void Estimator::corr_apply(EstFrameOut *out)
 
 std::string Estimator::map_summary() const
 {
-    char b[520];
+    if (const char *dir = std::getenv("E8_MAP_DUMP")) {  // map keyframe body poses (refined map frame, raw VIO) in TUM format
+        auto quat = [](const double *R, double *q) {  // q = x y z w
+            const double tr = R[0] + R[4] + R[8];
+            if (tr > 0) {
+                const double s = std::sqrt(tr + 1.0) * 2;
+                q[3] = 0.25 * s, q[0] = (R[7] - R[5]) / s, q[1] = (R[2] - R[6]) / s, q[2] = (R[3] - R[1]) / s;
+            } else if (R[0] > R[4] && R[0] > R[8]) {
+                const double s = std::sqrt(1.0 + R[0] - R[4] - R[8]) * 2;
+                q[3] = (R[7] - R[5]) / s, q[0] = 0.25 * s, q[1] = (R[1] + R[3]) / s, q[2] = (R[2] + R[6]) / s;
+            } else if (R[4] > R[8]) {
+                const double s = std::sqrt(1.0 + R[4] - R[0] - R[8]) * 2;
+                q[3] = (R[2] - R[6]) / s, q[0] = (R[1] + R[3]) / s, q[1] = 0.25 * s, q[2] = (R[5] + R[7]) / s;
+            } else {
+                const double s = std::sqrt(1.0 + R[8] - R[0] - R[4]) * 2;
+                q[3] = (R[3] - R[1]) / s, q[0] = (R[2] + R[6]) / s, q[1] = (R[5] + R[7]) / s, q[2] = 0.25 * s;
+            }
+        };
+        for (int w = 0; w < 2; w++) {
+            FILE *f = std::fopen((std::string(dir) + (w ? "/raw_traj.txt" : "/map_traj.txt")).c_str(), "w");
+            if (!f) continue;
+            for (const auto &k : map_.keyframes()) {
+                const Pose B = compose(w ? k.T_raw : k.T_wc, Tcb_);
+                double q[4];
+                quat(B.R, q);
+                std::fprintf(f, "%.9f %.6f %.6f %.6f %.9f %.9f %.9f %.9f\n", k.t, B.p[0], B.p[1], B.p[2], q[0], q[1], q[2], q[3]);
+            }
+            std::fclose(f);
+        }
+    }
+    char b[1000];
+    int n_mat = 0, n_sig = 0;
+    for (const auto &p : map_.points()) {
+        n_sig += p.sigma >= 0;
+        n_mat += p.n_obs >= o_.map.mat_nobs && p.sigma >= 0 && p.sigma <= o_.map.mat_sig;
+    }
     std::snprintf(b, sizeof b,
                   "map %s: %zu keyframes %zu points, association attempts %ld accepted %ld (rejected: few matches %ld, pnp %ld, drift bound %ld), "
                   "links %ld dropped %ld, solves with map %ld (mean %.1f map points), mode %d corrections %ld disagreeing %ld, covis ba %ld accepted %ld out of bound %ld, proximity links %ld follow %ld",
                   o_.map.enable ? "on" : "off", map_.keyframes().size(), map_.points().size(), n_assoc_try_, n_assoc_ok_, rej_[1], rej_[2], rej_[3],
                   n_assoc_links_, n_assoc_drop_, n_map_solves_, n_map_solves_ ? double(sum_map_pts_) / n_map_solves_ : 0.0, o_.map.mode, n_corr_set_, n_corr_disagree_, n_cba_, n_cba_ok_, n_cba_bound_, n_prox_, n_follow_);
+    if (o_.map.xpts) {
+        const size_t l = std::strlen(b);
+        std::snprintf(b + l, sizeof b - l, ", extra points: created %ld projection obs %ld relinked %ld (mean %.2f ms per keyframe)", n_xp_new_, n_xp_proj_, n_xp_link_,
+                      n_xp_ ? sum_xp_ms_ / n_xp_ : 0.0);
+    }
+    if (o_.map.cba_cont) {
+        const size_t l = std::strlen(b);
+        std::snprintf(b + l, sizeof b - l, ", continuous covis ba %ld (write-back %ld, mean %.2f ms, max %.2f ms), points refined %d mature %d", n_cbc_, n_cbc_wb_,
+                      n_cbc_ ? sum_cbc_ms_ / n_cbc_ : 0.0, max_cbc_ms_, n_sig, n_mat);
+    }
     return b;
 }
 
@@ -941,9 +1014,24 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
         const auto &W0 = km_.window().front();
         auto it = feat_.find(W0.index);
         static const std::vector<KfFeat> none;
-        const Pose C = corr_pose();
+        Pose C = corr_pose();
+        if (o_.map.cba_cont && !map_.keyframes().empty()) {  // continue the refined map: raw motion since the last map keyframe
+            const MapKf &l = map_.keyframes().back();
+            C = compose(l.T_wc, inverse(l.T_raw));
+        }
         map_.add_keyframe(W0, it != feat_.end() ? it->second : none, km_.landmarks(), assoc_, o_.map.mode == 2 ? &C : nullptr);
         if (it != feat_.end()) feat_.erase(it);
+        if (o_.map.xpts) {
+            auto ot = orbfeat_.find(W0.index);
+            auto lt = xlinks_.find(W0.index);
+            static const std::vector<std::pair<int, int>> nolinks;
+            XStats xs;
+            map_.extra_step(ot != orbfeat_.end() ? std::move(ot->second) : std::vector<KfFeat>(), lt != xlinks_.end() ? lt->second : nolinks, o_.map,
+                            o_.kf.focal, &xs);
+            if (ot != orbfeat_.end()) orbfeat_.erase(ot);
+            if (lt != xlinks_.end()) xlinks_.erase(lt);
+            n_xp_proj_ += xs.proj + xs.fused, n_xp_new_ += xs.created, n_xp_link_ += xs.linked, sum_xp_ms_ += xs.ms, n_xp_++;
+        }
         if (o_.map.mode == 2) covis_step(W0.t);
     }
     km_.pop_oldest();
@@ -1188,6 +1276,14 @@ void Estimator::process_(const cv::Mat &img, double t, const std::vector<ImuSamp
     for (const auto &s : imu) ih_.add(s);
     float bg_fe[3];
     std::memcpy(bg_fe, st_ == EstState::VIO && !ks_.empty() ? ks_.back().bg : bg_init_, sizeof bg_fe);
+    if (feat_warm_s_ >= 0) {
+        const bool dense = st_ == EstState::VIO && t - t_init_ >= feat_warm_s_;
+        if (dense != feat_dense_ || out->reset) {
+            if (dense) fe_.set_density(feat_max_, feat_mindist_);
+            else fe_.set_density(o_.fe.klt.max_features, o_.fe.klt.min_distance);
+            feat_dense_ = dense;
+        }
+    }
     FrameObs fo;
     const auto tf = std::chrono::steady_clock::now();
     fe_.process(img, t, imu, bg_fe, &fo);
