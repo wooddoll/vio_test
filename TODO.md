@@ -11,7 +11,8 @@ dev_plan.md 단계 진행 중에 생긴 할 일과 추가 실험. 끝난 항목�
   - [ ] core `ba_marginalize` 기본 `vision_pivot` 1e-6과 나머지(c0) 음수 검사를 core 쪽으로 옮길지 검토. VINS 어댑터 실행에도 같은 붕괴가 있었을 수 있다(과거 cost 실패의 일부). reports/E8.md M5
   - [x] pose graph 루프 검출 recall: 추가 ORB 점 + 자세 예측 없는 검색 + yaw σ 조정, 최종 궤적 재방문 −56/−60% (results/E8/m8_summary.txt)
   - [x] 자세 예측 없는 검색 비용: 다중 색인 해싱 + 인라인 popcnt, 시도당 90~225 → 4~7 ms (results/E8/m9_summary.txt)
-  - [ ] 루프 엣지 오수락 GT 검사(측정 상대 자세 vs GT), 섭동 반복, 이어 붙인 시퀀스
+  - [x] 루프 엣지 오수락 GT 검사: 3.0% → yaw 문턱 2°로 1.2% (tools/loop_check.py, results/E8/m10_summary.txt)
+  - [ ] 남은 오수락 13개(1.2%) 원인, 섭동 반복, 이어 붙인 시퀀스
   - [ ] window 자세 R의 정규직교성이 시간이 갈수록 무너진다(V1_01에서 R·Rᵀ−I 최대 4e-5). VIO 자체에 영향이 있는지 보고, BA 갱신 뒤 R을 다시 정규화할지 정한다. 지도 삽입 쪽은 정규화로 막았다(reports/E8.md M6 분리 구조 재점검)
 - 이후 지도 기능(앵커 키프레임 단계식 등)은 VINS 어댑터가 아니라 새 파이프라인에서 만든다
 

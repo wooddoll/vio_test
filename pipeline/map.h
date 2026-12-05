@@ -114,6 +114,7 @@ struct MapOptions {
     int pg = 0, pg_nseq = 2, pg_min_gap = 20;
     double pg_sp_per_m = 0.02, pg_sp_min = 0.005, pg_sth_per_m_deg = 0.5, pg_sth_min_deg = 0.05;
     double pg_loop_sp = 0.05, pg_loop_sth_deg = 1.0, pg_huber = 3.0;
+    double pg_gate_yaw_deg = 0;  // loop edges whose relative yaw differs from the current graph estimate by more are dropped (0: off)
     // mode 2 (user decision 2026-12-05): keyframe-level covis BA in the map layer. Continuous
     // observations come from the KLT tracks, revisit links from the descriptor matching (projection,
     // PnP, two agreeing accepts). When a keyframe with links to old map points enters the map, the

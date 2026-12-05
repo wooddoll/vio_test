@@ -65,8 +65,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
     if (o_.map.v2) o_.map.oriented = true;
     if (const char *e = std::getenv("E8_MAP_MODE")) o_.map.mode = std::atoi(e);
     if (const char *e = std::getenv("E8_PG"))  // on, loop sigma m, loop sigma deg, sequential sigma per m, huber, sequential yaw sigma deg per m
-        std::sscanf(e, "%d,%lf,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber,
-                    &o_.map.pg_sth_per_m_deg);
+        std::sscanf(e, "%d,%lf,%lf,%lf,%lf,%lf,%lf", &o_.map.pg, &o_.map.pg_loop_sp, &o_.map.pg_loop_sth_deg, &o_.map.pg_sp_per_m, &o_.map.pg_huber,
+                    &o_.map.pg_sth_per_m_deg, &o_.map.pg_gate_yaw_deg);
     if (const char *e = std::getenv("E8_LF"))  // pose-free loop search: on, every, vote hamming, min votes, min inliers, max dp, max drot
         std::sscanf(e, "%d,%d,%d,%d,%d,%lf,%lf,%f,%d", &o_.map.lf, &o_.map.lf_every, &o_.map.lf_vote_ham, &o_.map.lf_min_votes, &o_.map.lf_min_inl,
                     &o_.map.lf_max_dp, &o_.map.lf_max_drot_deg, &o_.map.lf_thr_px, &o_.map.lf_mih);
@@ -742,6 +742,7 @@ void Estimator::map_step(EstFrameOut *out)
         cur.T_wc = compose(C, cur.T_wc);
     }
     map_.associate(cur, *FV, cam_, o_.map, km_.landmarks(), assoc_, mem_, &links, &st, log_cand ? &ev_ : nullptr);
+    bool lf_used = false;
     if (links.empty() && o_.map.mode == 1 && o_.map.lf && (n_lf_call_++ % o_.map.lf_every) == 0) {  // pose-free loop search
         AssocStats s2;
         std::vector<std::pair<int, int>> l2;
@@ -758,7 +759,7 @@ void Estimator::map_step(EstFrameOut *out)
                           s2.votes, s2.vote_kf, s2.vote_kf >= 0 ? map_.keyframes()[s2.vote_kf].t : 0.0, s2.matches, s2.inliers, s2.dp, s2.drot_deg, s2.reject, s2.ms);
             ev_.push_back(b);
         }
-        if (!l2.empty()) links = l2, st = s2, n_lf_ok_++;
+        if (!l2.empty()) links = l2, st = s2, n_lf_ok_++, lf_used = true;
     }
     if (st.candidates == 0) return;
     n_assoc_try_++;
@@ -798,7 +799,7 @@ void Estimator::map_step(EstFrameOut *out)
     const size_t n_pnp_links = links.size();
     if (o_.map.mode >= 1) {
         const bool agree = corr_update(W.back().t, st, o_.map.mode == 1 && !o_.map.pg);
-        if (o_.map.mode == 1 && o_.map.pg && agree) pg_loop(st, links);
+        if (o_.map.mode == 1 && o_.map.pg && agree) pg_loop(st, links, lf_used ? 1 : 0);
         if (o_.map.mode == 2 && !agree) return;  // links only after two agreeing accepted PnP poses
         if (o_.map.mode == 2 && o_.map.prox) {  // (D) stage 2: proximity association under the PnP pose
             Pose Tp;
@@ -856,7 +857,7 @@ void Estimator::pg_add_node()
     pg_.add_node(yaw_of(B.R), B.p, o_.map.pg_nseq, o_.map.pg_sp_per_m, o_.map.pg_sp_min, o_.map.pg_sth_per_m_deg * d2r, o_.map.pg_sth_min_deg * d2r);
 }
 
-void Estimator::pg_loop(const AssocStats &st, const std::vector<std::pair<int, int>> &links)
+void Estimator::pg_loop(const AssocStats &st, const std::vector<std::pair<int, int>> &links, int src)
 {
     const int L = pg_.size() - 1;
     if (L < 1) return;
@@ -876,7 +877,24 @@ void Estimator::pg_loop(const AssocStats &st, const std::vector<std::pair<int, i
     const double thm = pg_.th_raw(m), *pm = pg_.p_raw(m), c = std::cos(thm), s = std::sin(thm);
     const double d[3] = {BLm.p[0] - pm[0], BLm.p[1] - pm[1], BLm.p[2] - pm[2]};
     const double dp[3] = {c * d[0] + s * d[1], -s * d[0] + c * d[1], d[2]};
-    pg_.add_loop(m, L, dp, std::remainder(yaw_of(BLm.R) - thm, 2 * M_PI), o_.map.pg_loop_sp, o_.map.pg_loop_sth_deg * M_PI / 180.0);
+    const double dth = std::remainder(yaw_of(BLm.R) - thm, 2 * M_PI);
+    if (o_.map.pg_gate_yaw_deg > 0) {  // yaw consistency with the graph (VIO yaw drift is small; wrong loops are mostly yaw errors)
+        const double inno = std::remainder(dth - (pg_.th(L) - pg_.th(m)), 2 * M_PI) * 180.0 / M_PI;
+        if (std::abs(inno) > o_.map.pg_gate_yaw_deg) {
+            n_pg_gate_++;
+            char b[160];
+            std::snprintf(b, sizeof b, "estimator: pose graph loop %d-%d dropped: yaw innovation %.2f deg\n", m, L, inno);
+            ev_.push_back(b);
+            return;
+        }
+    }
+    pg_.add_loop(m, L, dp, dth, o_.map.pg_loop_sp, o_.map.pg_loop_sth_deg * M_PI / 180.0);
+    {  // loop edge record (tools: GT check of the measured relative pose)
+        char b[200];
+        std::snprintf(b, sizeof b, "pgloop %.6f %.6f %.4f %.4f %.4f %.5f %d %d %d\n", map_.keyframes()[m].t, map_.keyframes()[L].t, dp[0], dp[1], dp[2], dth, src, best,
+                      st.inliers);
+        ev_.push_back(b);
+    }
     n_pg_loop_++;
     PgStats ps;
     if (!pg_.optimize(10, o_.map.pg_huber, &ps)) return;
@@ -1108,8 +1126,8 @@ std::string Estimator::map_summary() const
     }
     if (o_.map.pg) {
         size_t l = std::strlen(b);
-        std::snprintf(b + l, sizeof b - l, ", pose graph: %d nodes, %ld loop edges, %ld solves (mean %.2f ms, max %.2f ms), %ld node skips", pg_.size(), n_pg_loop_,
-                      n_pg_opt_, n_pg_opt_ ? sum_pg_ms_ / n_pg_opt_ : 0.0, max_pg_ms_, n_pg_skip_);
+        std::snprintf(b + l, sizeof b - l, ", pose graph: %d nodes, %ld loop edges, %ld solves (mean %.2f ms, max %.2f ms), %ld node skips, %ld yaw-gated", pg_.size(),
+                      n_pg_loop_, n_pg_opt_, n_pg_opt_ ? sum_pg_ms_ / n_pg_opt_ : 0.0, max_pg_ms_, n_pg_skip_, n_pg_gate_);
     }
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
