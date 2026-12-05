@@ -128,7 +128,9 @@ private:
     };
     void reset(const char *why, double t);
     void process_(const cv::Mat &img, double t, const std::vector<ImuSample> &imu, EstFrameOut *out);
-    void corr_update(double t, const AssocStats &st);  // map mode 1: target correction from an accepted PnP pose
+    bool corr_update(double t, const AssocStats &st, bool set_target);  // agreement of two accepted PnP poses (mode 1: sets the target)
+    Pose corr_pose() const;                                             // map frame <- raw (current target)
+    void covis_step(double t);                                          // mode 2: covis BA after a keyframe entered the map
     void corr_apply(EstFrameOut *out);                 // map mode 1: rate-limited correction of the output
     bool try_init(double t);
     bool try_static_init(double t, const FrameObs &fo);
@@ -212,6 +214,7 @@ private:
     double raw_p_[3] = {0, 0, 0};  // previous raw output position (distance travelled)
     double corr_last_t_ = -1e9;
     long n_corr_set_ = 0, n_corr_disagree_ = 0;
+    long n_cba_ = 0, n_cba_ok_ = 0, n_cba_bound_ = 0;
     std::vector<std::pair<double, Pose>> init_win_;
     // image stillness: previous frame tracks and the time the image became still
     std::unordered_map<int, std::pair<float, float>> prev_uv_;

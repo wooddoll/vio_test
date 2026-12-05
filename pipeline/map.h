@@ -35,9 +35,16 @@ struct KfFeat {
     std::array<uint8_t, 32> desc;
 };
 
+struct MapKfObs {
+    int pt;
+    float x, y;  // normalized
+};
+
 struct MapKf {
     double t;
-    Pose T_wc;
+    Pose T_wc;   // map frame (mode 2: the raw pose through the map correction at insertion, then covis BA)
+    Pose T_raw;  // raw VIO pose when it left the window
+    std::vector<MapKfObs> obs;
 };
 
 struct MapPoint {
@@ -46,6 +53,8 @@ struct MapPoint {
     float hx, hy;       // normalized bearing in the host
     float X[3];         // world
     std::array<uint8_t, 32> desc;
+    bool has_desc = true;
+    bool relinked = false;  // a later track was tied to it by the descriptor matching (revisit)
     int n_assoc = 0;
 };
 
@@ -76,7 +85,36 @@ struct MapOptions {
     // walk toward the target in proportion to the distance travelled (raw output), so a correction
     // adds at most step_m / step_deg per m to the relative error over any distance (a per-frame
     // limit put a 6.5 cm step into 1 m segments of slow starts, reports/E8.md M6 (b))
-    double step_m = 0.01, step_deg = 0.02;                         // per m travelled
+    double step_m = 0.005, step_deg = 0.01;                        // per m travelled (rate sweep: knee of the RPE cost, reports/E8.md)
+    // mode 2 (user decision 2026-12-05): keyframe-level covis BA in the map layer. Continuous
+    // observations come from the KLT tracks, revisit links from the descriptor matching (projection,
+    // PnP, two agreeing accepts). When a keyframe with links to old map points enters the map, the
+    // newest cba_free map keyframes and their points are optimized against fixed map keyframes at
+    // least cba_min_age s older (joined to them only through the links), with weak raw-VIO relative
+    // pose priors between consecutive free keyframes. The newest keyframe's optimized pose against its
+    // raw pose sets the output correction target; the map keeps the refined poses and points.
+    int cba_free = 10;
+    double cba_min_age = 10.0;
+    int cba_min_links = 30;          // observations of relinked points in the free keyframes (long continuous tracks do not count)
+    int cba_min_fixed = 3;
+    int cba_max_fixed = 20;
+    int cba_iters = 10;
+    double cba_huber_px = 1.5;
+    double cba_sig_rot = 0.01, cba_sig_pos = 0.05;  // relative pose prior per edge (inflated: the observations carry the geometry)
+    double cba_inlier_px = 3.0;
+    double cba_min_inlier = 0.6;     // link observations within cba_inlier_px after the solve
+    double cba_max_dc_m = 0.5, cba_max_dc_deg = 5.0;  // change of the correction target per solve
+    int cba_min_link_pts = 15;       // distinct relinked points
+    double cba_max_sig_yaw_deg = 0.2, cba_max_sig_pos = 0.05;  // marginal std of the newest keyframe (1 px observations)
+    bool cba_writeback = false;      // keep the optimized poses and points in the map (off: each solve starts from the inserted map)
+};
+
+struct CovisStats {
+    int free = 0, fixed = 0, points = 0, obs = 0, links = 0, link_pts = 0, link_inliers = 0, iters = 0, reject = 0;  // reject: 1 links, 2 solve, 3 inliers, 4 uncertain
+    double sig_yaw_deg = 0, sig_pos = 0;
+    Pose T_new;  // optimized pose of the newest map keyframe
+    double cost0 = 0, cost1 = 0;
+    bool ok = false;
 };
 
 struct AssocStats {
@@ -92,8 +130,12 @@ class Map {
 public:
     void clear() { kf_.clear(), pt_.clear(), by_track_.clear(); }
     // A keyframe leaving the window: its landmarks (live landmark table) become map points.
+    // C: map frame <- raw VIO frame for the pose and the new points (nullptr: identity).
+    // Observations of tracks that already are map points, or are linked to one (assoc), are added to it.
     void add_keyframe(const Keyframe &kf, const std::vector<KfFeat> &feat, const std::unordered_map<int, Landmark> &L,
-                      const std::unordered_map<int, int> &assoc);
+                      const std::unordered_map<int, int> &assoc, const Pose *C = nullptr);
+    // Mode 2 covis BA on the newest map keyframes (see MapOptions); writes back when st->ok.
+    bool covis_ba(const MapOptions &o, float focal, CovisStats *st);
     // Matches of the newest keyframe (pose solved, features with descriptors) to the map.
     // skip: track ids that must not be matched (live landmarks of the window, existing
     // associations). New associations (track id, map point) go to out.
