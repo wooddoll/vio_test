@@ -419,7 +419,7 @@ int Map::track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det
             if (seen[ob.pt]) continue;
             seen[ob.pt] = 1;
             const MapPoint &p = pt_[ob.pt];
-            if (!p.has_desc || L.count(p.track) || p.n_obs < o.tl_min_nobs) continue;  // its KLT track is still a window landmark
+            if (!p.has_desc || L.count(p.track) || p.n_obs < o.tl_min_nobs || (o.tl_mature && !p.mature)) continue;  // its KLT track is still a window landmark
             double e[3] = {p.X[0] - T.p[0], p.X[1] - T.p[1], p.X[2] - T.p[2]}, Xc[3];
             g3::mtv(T.R, e, Xc);
             if (Xc[2] < 0.1) continue;
@@ -447,6 +447,126 @@ int Map::track_local(const Pose &T, double t_cur, const std::vector<KfFeat> &det
         if (best_pt[i] >= 0) out->push_back({(int)i, best_pt[i]});
     if ((int)out->size() < o.tl_min) out->clear();
     return (int)out->size();
+}
+
+void Map::retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_mature)
+{
+    if (kf_.empty()) return;
+    // index new observations (keyframes may get observations after they were added: extra points with older keyframes)
+    if (pidx_.size() < pt_.size()) pidx_.resize(pt_.size());
+    pidx_done_.resize(kf_.size(), 0);
+    for (size_t k = 0; k < kf_.size(); k++)
+        for (; pidx_done_[k] < kf_[k].obs.size(); pidx_done_[k]++) {
+            const int pt = kf_[k].obs[pidx_done_[k]].pt;
+            if (pt >= (int)pidx_.size()) pidx_.resize(pt + 1);
+            pidx_[pt].push_back({(int)k, (int)pidx_done_[k]});
+        }
+    const MapKf &N = kf_.back();
+    const double thr = o.rt_max_px / focal;
+    for (const auto &ob0 : N.obs) {
+        const int ip = ob0.pt;
+        MapPoint &P = pt_[ip];
+        // views: (camera centre, world ray, pose, normalized obs), newest 20
+        struct V {
+            const Pose *T;
+            double c[3], d[3];
+            float x, y;
+            bool in;
+        };
+        std::vector<V> vs;
+        for (const auto &e : pidx_[ip]) {
+            const auto &ob = kf_[e.first].obs;
+            if (e.second >= (int)ob.size() || ob[e.second].pt != ip) continue;
+            V v;
+            v.T = &kf_[e.first].T_wc;
+            const double b[3] = {ob[e.second].x, ob[e.second].y, 1.0};
+            g3::mv(v.T->R, b, v.d);
+            const double n = g3::norm(v.d);
+            for (int a = 0; a < 3; a++) v.d[a] /= n, v.c[a] = v.T->p[a];
+            v.x = ob[e.second].x, v.y = ob[e.second].y, v.in = true;
+            vs.push_back(v);
+        }
+        if ((int)vs.size() > 20) vs.erase(vs.begin(), vs.end() - 20);
+        if ((int)vs.size() < std::max(o.rt_min_obs, 2)) continue;
+        double X[3] = {P.X[0], P.X[1], P.X[2]};
+        auto midpoint = [&]() {
+            double A[9] = {0}, b[3] = {0};
+            int n = 0;
+            for (const auto &v : vs) {
+                if (!v.in) continue;
+                n++;
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++) {
+                        const double m = (i == j ? 1.0 : 0.0) - v.d[i] * v.d[j];
+                        A[3 * i + j] += m;
+                        b[i] += m * v.c[j];
+                    }
+            }
+            double Ai[9];
+            if (n < 2 || !g3::inv3(A, Ai)) return false;
+            g3::mv(Ai, b, X);
+            return true;
+        };
+        auto gn = [&](double *H) {  // point-only GN, 4 iterations; H: final J^T J (normalized units)
+            for (int it = 0; it < 4; it++) {
+                double h[9] = {0}, g[3] = {0};
+                for (const auto &v : vs) {
+                    if (!v.in) continue;
+                    const double e[3] = {X[0] - v.c[0], X[1] - v.c[1], X[2] - v.c[2]};
+                    double Xc[3];
+                    g3::mtv(v.T->R, e, Xc);
+                    if (Xc[2] < 1e-3) continue;
+                    const double iz = 1.0 / Xc[2], r[2] = {Xc[0] * iz - v.x, Xc[1] * iz - v.y};
+                    // d proj / d Xc, times R^T (d Xc / d X)
+                    const double Jp[6] = {iz, 0, -Xc[0] * iz * iz, 0, iz, -Xc[1] * iz * iz};
+                    double J[6];
+                    for (int a = 0; a < 2; a++)
+                        for (int j = 0; j < 3; j++) J[3 * a + j] = Jp[3 * a] * v.T->R[j * 3] + Jp[3 * a + 1] * v.T->R[j * 3 + 1] + Jp[3 * a + 2] * v.T->R[j * 3 + 2];
+                    for (int i = 0; i < 3; i++) {
+                        for (int j = 0; j < 3; j++) h[3 * i + j] += J[i] * J[j] + J[3 + i] * J[3 + j];
+                        g[i] += J[i] * r[0] + J[3 + i] * r[1];
+                    }
+                }
+                double hi[9], dx[3];
+                if (!g3::inv3(h, hi)) return false;
+                g3::mv(hi, g, dx);
+                for (int a = 0; a < 3; a++) X[a] -= dx[a];
+                std::memcpy(H, h, sizeof h);
+                if (g3::norm(dx) < 1e-6) break;
+            }
+            return true;
+        };
+        double H[9];
+        if (!midpoint() || !gn(H)) continue;
+        // drop views above rt_max_px and solve again
+        int ng = 0;
+        for (auto &v : vs) {
+            const double e[3] = {X[0] - v.c[0], X[1] - v.c[1], X[2] - v.c[2]};
+            double Xc[3];
+            g3::mtv(v.T->R, e, Xc);
+            v.in = Xc[2] > 0.05 && std::hypot(Xc[0] / Xc[2] - v.x, Xc[1] / Xc[2] - v.y) <= thr;
+            ng += v.in;
+        }
+        if (ng < 2 || (ng < (int)vs.size() && !gn(H))) continue;
+        double par = 0;
+        for (size_t i = 0; i < vs.size(); i++)
+            for (size_t j = i + 1; j < vs.size(); j++)
+                if (vs[i].in && vs[j].in) {  // ray angle at the point
+                    double a[3], b[3];
+                    for (int k = 0; k < 3; k++) a[k] = X[k] - vs[i].c[k], b[k] = X[k] - vs[j].c[k];
+                    const double cs = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (g3::norm(a) * g3::norm(b));
+                    par = std::max(par, std::acos(std::max(-1.0, std::min(1.0, cs))));
+                }
+        double Hi[9];
+        if (!g3::inv3(H, Hi)) continue;
+        const double sig = std::sqrt(std::max(0.0, Hi[0] + Hi[4] + Hi[8])) / focal;  // 1 px observations
+        for (int a = 0; a < 3; a++) P.X[a] = (float)X[a];
+        P.n_good = ng, P.par_deg = (float)(par * 180.0 / M_PI), P.sigma = (float)sig;
+        const bool was = P.mature;
+        P.mature = ng >= o.rt_min_obs && P.par_deg >= o.rt_min_par_deg && sig <= o.rt_max_sig;
+        (*n_tri)++;
+        if (P.mature && !was) (*n_mature)++;
+    }
 }
 
 int Map::pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,

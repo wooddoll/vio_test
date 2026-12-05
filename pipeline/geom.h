@@ -24,6 +24,17 @@ inline void mtm(const double *A, const double *B, double *C)  // C = A^T B
     for (int r = 0; r < 3; r++)
         for (int c = 0; c < 3; c++) C[3 * r + c] = A[r] * B[c] + A[3 + r] * B[3 + c] + A[6 + r] * B[6 + c];
 }
+inline bool inv3(const double *A, double *B)  // B = A^-1 (3x3); false if singular
+{
+    const double c0 = A[4] * A[8] - A[5] * A[7], c1 = A[5] * A[6] - A[3] * A[8], c2 = A[3] * A[7] - A[4] * A[6];
+    const double det = A[0] * c0 + A[1] * c1 + A[2] * c2;
+    if (!(std::abs(det) > 1e-300)) return false;
+    const double id = 1.0 / det;
+    B[0] = c0 * id, B[1] = (A[2] * A[7] - A[1] * A[8]) * id, B[2] = (A[1] * A[5] - A[2] * A[4]) * id;
+    B[3] = c1 * id, B[4] = (A[0] * A[8] - A[2] * A[6]) * id, B[5] = (A[2] * A[3] - A[0] * A[5]) * id;
+    B[6] = c2 * id, B[7] = (A[1] * A[6] - A[0] * A[7]) * id, B[8] = (A[0] * A[4] - A[1] * A[3]) * id;
+    return true;
+}
 inline void mmt(const double *A, const double *B, double *C)  // C = A B^T
 {
     for (int r = 0; r < 3; r++)

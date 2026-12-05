@@ -64,7 +64,9 @@ struct MapPoint {
     int n_obs = 0;          // map keyframes observing it
     float sigma = -1.0f;    // m, sqrt(trace(Hpp^-1)) of its last covis BA (poses held; 1 px observations); < 0: never refined
     float par_deg = 0.0f;   // largest ray angle between its observations seen in a covis BA
-    bool host_prior = false;  // the host bearing is a KLT observation already in the marginalization prior
+    bool host_prior = false;
+    bool mature = false;      // multi-view re-triangulated: >= rt_min_obs inlier views, parallax >= rt_min_par_deg, sigma <= rt_max_sig
+    int n_good = 0;           // inlier views of its last re-triangulation  // the host bearing is a KLT observation already in the marginalization prior
 };
 
 struct MapOptions {
@@ -168,6 +170,11 @@ struct MapOptions {
     int tl_mv_prior = 0;      // 1: fixed views only from observations not in the marginalization prior (instead of min_age_s)
     int tl_gauge = 0;
     double tl_align_gain = 1.0;  // low-pass gain of the alignment update (1: the last PnP)
+    // multi-view re-triangulation of the map points seen by each new map keyframe (rt_min_obs 0: off);
+    // with tl_mature only mature points are tracked
+    int rt_min_obs = 0;
+    double rt_min_par_deg = 3.0, rt_max_px = 2.0, rt_max_sig = 0.1;
+    int tl_mature = 0;
     int tl_align = 0;         // 1: map keyframes and points enter the BA moved by the 4-DoF map -> window transform of the last accepted gate         // 1: the window keeps its 4-DoF gauge with map keyframes (core map_gauge4)      // only map points seen in at least this many keyframes are tracked          // 0: PnP RANSAC, 1: pose-only GN from the VIO pose (ORB-SLAM TrackLocalMap)            // write the solved point back to the map     // map points per window problem (core: at most 8 map keyframes host them)  // used detections take part in the matching; a match to one adds an observation (did not fix prev > 1)  // triangulate with the raw VIO poses (map poses: a refinement scale bias feeds back)
     // (D) stage 2 (user design 2026-12-04, run 2026-12-05): after two agreeing PnP accepts, the PnP pose
     // projects the nearby map points into the keyframe and each takes the single KLT feature within
@@ -241,6 +248,9 @@ public:
     int pnp_filter(const Pose &T, unsigned seed, const std::vector<KfFeat> &det, const VioCamera &cam, const MapOptions &o, float thr_px,
                    double max_dp, double max_drot_deg, std::vector<unsigned char> &mem, std::vector<std::pair<int, int>> *m,
                    Pose *T_out = nullptr) const;
+    // re-triangulate (linear midpoint + point-only Gauss-Newton, poses fixed) every point observed in the
+    // newest map keyframe from all its map keyframe observations; updates X, n_good, par_deg, sigma, mature
+    void retriangulate(const MapOptions &o, float focal, long *n_tri, long *n_mature);
     void set_rel(const Pose &rel) { if (!kf_.empty()) kf_.back().rel = rel, kf_.back().has_rel = true; }
     // (D) stage 2: proximity association under the camera pose T (map frame); appends (track id, map point)
     // to out, skipping tracks in skip and map points already in out
@@ -254,6 +264,8 @@ private:
     bool covis_core(const MapOptions &o, float focal, CovisStats *st);
     std::vector<MapKf> kf_;
     std::vector<MapPoint> pt_;
+    std::vector<std::vector<std::pair<int, int>>> pidx_;  // point -> (map keyframe, index in its obs), incremental
+    std::vector<size_t> pidx_done_;  // per map keyframe: observations already indexed
     std::unordered_map<int, int> by_track_;
 };
 

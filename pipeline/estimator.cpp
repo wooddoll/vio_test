@@ -79,6 +79,8 @@ Estimator::Estimator(const VioCamera &cam, const double T_bc[16], double imu_rat
         std::sscanf(e, "%f,%f,%d,%d,%f,%d,%d", &o_.map.tl_px, &o_.map.tl_out_px, &o_.map.tl_min, &o_.map.tl_max_pts, &o_.map.tl_pnp_px,
                     &o_.map.tl_wb, &o_.map.tl_gate);
     if (o_.map.mode == 3) o_.map.max_map_points = o_.map.tl_max_pts;
+    if (const char *e = std::getenv("E8_RT"))  // re-triangulation: min inlier views, min parallax deg, max px, max sigma m; tracking mature only
+        std::sscanf(e, "%d,%lf,%lf,%lf,%d", &o_.map.rt_min_obs, &o_.map.rt_min_par_deg, &o_.map.rt_max_px, &o_.map.rt_max_sig, &o_.map.tl_mature);
     if (const char *e = std::getenv("E8_TL_ALIGN")) std::sscanf(e, "%d,%lf", &o_.map.tl_align, &o_.map.tl_align_gain);
     if (const char *e = std::getenv("E8_TL_GAUGE")) o_.map.tl_gauge = std::atoi(e);
     if (const char *e = std::getenv("E8_TL_MV")) std::sscanf(e, "%d,%d,%d", &o_.map.tl_mv_min, &o_.map.tl_mv_max, &o_.map.tl_mv_prior);
@@ -978,6 +980,11 @@ std::string Estimator::map_summary() const
     if (o_.map.mode == 3) {
         size_t l = std::strlen(b);
         l += std::snprintf(b + l, sizeof b - l, ", local map tracking: %ld observations (of %ld matches) in %ld keyframes, %ld point write-backs", n_tl_, n_tl_cand_, n_tl_kf_, n_tl_wb_);
+        if (o_.map.rt_min_obs > 0) {
+            long nm = 0;
+            for (const auto &p : map_.points()) nm += p.mature;
+            l += std::snprintf(b + l, sizeof b - l, ", re-triangulation: %ld solves, %ld mature points of %zu", n_rt_, nm, map_.points().size());
+        }
         if (o_.map.tl_align) l += std::snprintf(b + l, sizeof b - l, ", alignment: %ld updates, last yaw %.2f deg t %.3f %.3f %.3f", n_md_, md_yaw_ * 180.0 / M_PI, md_t_[0], md_t_[1], md_t_[2]);
         if (o_.map.tl_mv_min > 0) l += std::snprintf(b + l, sizeof b - l, ", multi-view: %ld point solves with %ld fixed map observations", n_mv_pts_, n_mv_obs_);
         if (o_.map.tl_step_m > 0) l += std::snprintf(b + l, sizeof b - l, ", %ld output jumps absorbed", n_absorb_);
@@ -1303,6 +1310,7 @@ bool Estimator::marginalize_oldest(EstFrameOut *out)
             n_xp_proj_ += xs.proj + xs.fused, n_xp_new_ += xs.created, n_xp_link_ += xs.linked, sum_xp_ms_ += xs.ms, n_xp_++;
         }
         if (o_.map.mode == 2) covis_step(W0.t);
+        if (o_.map.rt_min_obs > 0) map_.retriangulate(o_.map, o_.kf.focal, &n_rt_, &n_rt_mat_);
     }
     km_.pop_oldest();
     ks_.erase(ks_.begin());
